@@ -182,6 +182,16 @@ public final class ComplexExpressionEngine {
                     if (value == null) throw new IllegalArgumentException("Undefined variable " + name);
                     return value;
                 }
+                if (name.equalsIgnoreCase("root")) {
+                    ComplexValue degree = parseExpression();
+                    require(',');
+                    ComplexValue radicand = parseExpression();
+                    require(')');
+                    if (degree.imaginary() != 0.0 || degree.real() == 0.0) {
+                        throw new ArithmeticException("Root domain");
+                    }
+                    return radicand.pow(1.0 / degree.real());
+                }
                 ComplexValue argument = parseExpression();
                 require(')');
                 return function(name, argument);

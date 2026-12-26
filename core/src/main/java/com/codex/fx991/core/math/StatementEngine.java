@@ -83,7 +83,7 @@ public final class StatementEngine {
     }
 
     private static Assignment makeAssignment(String expression, String target) {
-        String variable = target.trim();
+        String variable = target.replace("\u2063", "").trim();
         if (!VARIABLE_NAMES.contains(variable)) {
             throw new IllegalArgumentException("Assignment target must be A-F, x, y, or z");
         }
@@ -92,7 +92,9 @@ public final class StatementEngine {
 
     private static String requireStatement(String value) {
         String trimmed = value.trim();
-        if (trimmed.isEmpty()) throw new IllegalArgumentException("Empty statement");
+        if (trimmed.replace("\u2063", "").trim().isEmpty()) {
+            throw new IllegalArgumentException("Empty statement");
+        }
         return trimmed;
     }
 

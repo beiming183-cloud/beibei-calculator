@@ -917,7 +917,7 @@ public final class ScalarExpressionEngine {
         if (base < 0.0 && exponent != Math.rint(exponent)) {
             Rational rational = exactExponent == null ? null : exactExponent.rational();
             if (rational == null || rational.denominator().mod(java.math.BigInteger.TWO).signum() == 0) {
-                throw math("Power domain", position);
+                throw math("Complex power domain", position);
             }
             double magnitude = Math.pow(-base, exponent);
             return rational.numerator().abs().testBit(0) ? -magnitude : magnitude;
@@ -929,7 +929,7 @@ public final class ScalarExpressionEngine {
         if (!Double.isFinite(degree) || degree == 0.0) throw math("Root domain", position);
         if (radicand < 0.0) {
             if (degree != Math.rint(degree) || (((long) degree) & 1L) == 0L) {
-                throw math("Root domain", position);
+                throw math("Complex root domain", position);
             }
             return -Math.pow(-radicand, 1.0 / degree);
         }

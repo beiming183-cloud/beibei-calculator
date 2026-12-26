@@ -65,6 +65,10 @@ public final class CnCwUiState {
     private final List<String> spreadsheetCells;
     private final String spreadsheetFormula;
     private final List<CnCwScreen> navigationPath;
+    private final String livePreview;
+    private final String resultFormatToggleHint;
+    private final boolean canUndo;
+    private final int historySize;
 
     CnCwUiState(CnCwModel model,
                 CnCwScreen screen,
@@ -106,7 +110,11 @@ public final class CnCwUiState {
                 int spreadsheetColumn,
                 List<String> spreadsheetCells,
                 String spreadsheetFormula,
-                List<CnCwScreen> navigationPath) {
+                List<CnCwScreen> navigationPath,
+                String livePreview,
+                String resultFormatToggleHint,
+                boolean canUndo,
+                int historySize) {
         this.model = Objects.requireNonNull(model, "model");
         this.screen = Objects.requireNonNull(screen, "screen");
         this.application = application;
@@ -150,6 +158,10 @@ public final class CnCwUiState {
         this.spreadsheetCells = com.codex.fx991.core.Compat.copyList(spreadsheetCells);
         this.spreadsheetFormula = spreadsheetFormula == null ? "" : spreadsheetFormula;
         this.navigationPath = com.codex.fx991.core.Compat.copyList(navigationPath);
+        this.livePreview = livePreview == null ? "" : livePreview;
+        this.resultFormatToggleHint = resultFormatToggleHint == null ? "" : resultFormatToggleHint;
+        this.canUndo = canUndo;
+        this.historySize = Math.max(0, historySize);
     }
 
     public CnCwModel model() { return model; }
@@ -239,4 +251,9 @@ public final class CnCwUiState {
     public List<String> spreadsheetCells() { return spreadsheetCells; }
     public String spreadsheetFormula() { return spreadsheetFormula; }
     public List<CnCwScreen> navigationPath() { return navigationPath; }
+    public String livePreview() { return livePreview; }
+    public boolean canToggleResultFormat() { return !resultFormatToggleHint.isEmpty(); }
+    public String resultFormatToggleHint() { return resultFormatToggleHint; }
+    public boolean canUndo() { return canUndo; }
+    public int historySize() { return historySize; }
 }

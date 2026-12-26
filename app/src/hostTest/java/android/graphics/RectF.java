@@ -9,5 +9,7 @@ public class RectF {
  public float height(){return bottom-top;}
  public float centerX(){return (left+right)*0.5f;}
  public float centerY(){return (top+bottom)*0.5f;}
+ public boolean isEmpty(){return left>=right||top>=bottom;}
+ public void setEmpty(){left=top=right=bottom=0f;}
  public boolean contains(float x,float y){return x>=left&&x<right&&y>=top&&y<bottom;}
 }

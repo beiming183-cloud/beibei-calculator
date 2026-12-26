@@ -49,7 +49,8 @@ public enum CnCwScreen {
     TOOLS_CONVERSION,
     VARIABLES,
     FUNCTIONS,
-    FORMAT;
+    FORMAT,
+    HISTORY;
 
     /** Returns whether this is one of the ten/twelve application landing screens. */
     public boolean isApplication() {
@@ -73,7 +74,7 @@ public enum CnCwScreen {
                     CATALOG_CONSTANT_ITEMS, CATALOG_CONVERSIONS,
                     CATALOG_CONVERSION_ITEMS,
                     CATALOG_PROBABILITY, CATALOG_COMPLEX, TOOLS, CATALOG_RELATIONS,
-                    TOOLS_CONVERSION, VARIABLES, FUNCTIONS, FORMAT -> true;
+                    TOOLS_CONVERSION, VARIABLES, FUNCTIONS, FORMAT, HISTORY -> true;
             default -> false;
         };
     }

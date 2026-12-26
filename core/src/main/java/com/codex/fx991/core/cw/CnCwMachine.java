@@ -52,6 +52,8 @@ public final class CnCwMachine {
     private final Map<String, ExactValue> exactVariables = new HashMap<>();
     private final Deque<Navigation> navigation = new ArrayDeque<>();
     private final List<HistoryEntry> history = new ArrayList<>();
+    private final Map<ApplicationMode, List<HistoryEntry>> savedHistories =
+            new java.util.EnumMap<>(ApplicationMode.class);
     private final List<Token> tokens = new ArrayList<>();
     private final CnCwLinearAlgebraMemory linearAlgebraMemory = new CnCwLinearAlgebraMemory();
     private final SpreadsheetModel spreadsheet;
@@ -135,6 +137,9 @@ public final class CnCwMachine {
         exactVariables.putAll(source.exactVariables);
         navigation.addAll(source.navigation);
         history.addAll(source.history);
+        for (Map.Entry<ApplicationMode, List<HistoryEntry>> entry : source.savedHistories.entrySet()) {
+            savedHistories.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+        }
         tokens.addAll(source.tokens);
         linearAlgebraMemory.copyFrom(source.linearAlgebraMemory);
 
@@ -206,6 +211,87 @@ public final class CnCwMachine {
     }
 
     public CnCwUiState state() { return state; }
+
+    /** Applies a validated settings snapshot without discarding unrelated state. */
+    public CnCwUiState applySettings(CnCwSettings next) {
+        if (next == null) return state;
+        settings = next;
+        publish();
+        return state;
+    }
+
+    /** Exports settings, variables, Ans, custom functions, and Calculate history. */
+    public String exportPersistentState() {
+        List<HistoryEntry> sourceHistory = application == ApplicationMode.CALCULATE
+                ? history : savedHistories.getOrDefault(ApplicationMode.CALCULATE, history);
+        List<CnCwStateCodec.PersistedHistory> persisted = new ArrayList<>();
+        for (HistoryEntry entry : sourceHistory) {
+            if (entry.applicationResult != null || entry.tokens.isEmpty()) continue;
+            String source = tokenEvaluationSource(entry.tokens);
+            if (!source.isEmpty()) {
+                persisted.add(new CnCwStateCodec.PersistedHistory(
+                        source, entry.result, entry.processDisplay));
+            }
+        }
+        return CnCwStateCodec.encode(new CnCwStateCodec.Snapshot(
+                settings, variables, ans, hasAns, ansProcessDisplay,
+                complexAns, hasComplexAns, functionFSource, functionGSource, persisted));
+    }
+
+    /** Restores a previously exported state snapshot; returns false if absent or invalid. */
+    public boolean importPersistentState(String serialized) {
+        CnCwStateCodec.Snapshot snapshot = CnCwStateCodec.decode(serialized);
+        if (snapshot == null) return false;
+        settings = snapshot.settings();
+        for (String name : VARIABLE_NAMES) {
+            double val = snapshot.variables().getOrDefault(name, 0.0);
+            variables.put(name, val);
+            ExactValue exact = simpleExact(val);
+            if (exact == null) exactVariables.remove(name);
+            else exactVariables.put(name, exact);
+        }
+        ans = snapshot.ans();
+        hasAns = snapshot.hasAns();
+        ansProcessDisplay = snapshot.ansProcessDisplay() == null ? "" : snapshot.ansProcessDisplay();
+        exactAns = hasAns ? simpleExact(ans) : null;
+        complexAns = snapshot.complexAns() == null ? ComplexValue.ZERO : snapshot.complexAns();
+        hasComplexAns = snapshot.hasComplexAns();
+        clearFunctionDefinitions();
+        if (snapshot.functionFSource() != null && !snapshot.functionFSource().isEmpty()) {
+            try {
+                functionF = ScalarExpressionEngine.compile(snapshot.functionFSource());
+                functionFSource = snapshot.functionFSource();
+            } catch (RuntimeException ignored) { }
+        }
+        if (snapshot.functionGSource() != null && !snapshot.functionGSource().isEmpty()) {
+            try {
+                functionG = ScalarExpressionEngine.compile(snapshot.functionGSource());
+                functionGSource = snapshot.functionGSource();
+            } catch (RuntimeException ignored) { }
+        }
+        List<HistoryEntry> restored = new ArrayList<>();
+        for (CnCwStateCodec.PersistedHistory item : snapshot.history()) {
+            List<Token> parsed = parsePastedTokens(item.source());
+            if (parsed == null || parsed.isEmpty()) continue;
+            CnCwCalculationState calcState = CnCwCalculationState.textResult(item.result());
+            restored.add(new HistoryEntry(parsed, item.result(), item.processDisplay(),
+                    null, calcState));
+        }
+        savedHistories.put(ApplicationMode.CALCULATE, restored);
+        if (application == ApplicationMode.CALCULATE) {
+            history.clear();
+            history.addAll(restored);
+            historyIndex = history.size();
+        }
+        publish();
+        return true;
+    }
+
+    private static String tokenEvaluationSource(List<Token> source) {
+        StringBuilder out = new StringBuilder(source.size() * 2);
+        for (Token token : source) out.append(token.evaluation);
+        return out.toString();
+    }
 
     /**
      * Returns the human-readable calculation process for inspection/copying.
@@ -831,6 +917,7 @@ public final class CnCwMachine {
         conversionCategoryIndex = 0;
         tokens.clear();
         history.clear();
+        savedHistories.clear();
         resetStatementSequence();
         formatConverted = false;
         engineeringMode = false;
@@ -853,6 +940,118 @@ public final class CnCwMachine {
             openApplication(model.applications().get(index));
             publish();
         }
+        return state;
+    }
+
+    /** Direct touch activation for any popup menu row (settings, catalog, format, history, etc.). */
+    public CnCwUiState activateMenuItem(int index) {
+        if (!poweredOn || !screen.isPopupMenu()) return state;
+        List<CnCwCommand> items = currentMenuItems();
+        if (index < 0 || index >= items.size()) return state;
+        selectedIndex = index;
+        activateMenuItem();
+        publish();
+        return state;
+    }
+
+    /** Moves popup menu selection by delta rows (clamped, non-wrapping) for touch scrolling. */
+    public CnCwUiState scrollMenu(int delta) {
+        if (!poweredOn || !screen.isPopupMenu() || delta == 0) return state;
+        List<CnCwCommand> items = currentMenuItems();
+        if (items.isEmpty()) return state;
+        int next = Math.max(0, Math.min(items.size() - 1, selectedIndex + delta));
+        if (next != selectedIndex) {
+            selectedIndex = next;
+            publish();
+        }
+        return state;
+    }
+
+    /** Direct touch activation for an application landing command row. */
+    public CnCwUiState activateModeCommand(int index) {
+        if (!poweredOn || !screen.isApplication() || !applicationLanding) return state;
+        List<CnCwCommand> commands = modeCommands(application);
+        if (index < 0 || index >= commands.size()) return state;
+        selectedIndex = index;
+        beginModeCommand(commands.get(index));
+        publish();
+        return state;
+    }
+
+    /** Moves application landing selection by delta rows (clamped) for touch scrolling. */
+    public CnCwUiState scrollModeLanding(int delta) {
+        if (!poweredOn || !screen.isApplication() || !applicationLanding || delta == 0) return state;
+        List<CnCwCommand> commands = modeCommands(application);
+        if (commands.isEmpty()) return state;
+        int next = Math.max(0, Math.min(commands.size() - 1, selectedIndex + delta));
+        if (next != selectedIndex) {
+            selectedIndex = next;
+            publish();
+        }
+        return state;
+    }
+
+    /** One-tap exact/fraction <-> decimal (or rectangular <-> polar) result toggle. */
+    public CnCwUiState toggleResultFormat() {
+        if (!poweredOn || !screen.isApplication() || !resultShown || errorShown
+                || applicationResult != null) return state;
+        FormatToggleTarget target = computeFormatToggleTarget();
+        if (target == null) return state;
+        CnCwCalculationState valueState = formatSourceState();
+        if (!formatConverted) originalResult = result;
+        engineeringMode = false;
+        result = target.nextDisplay;
+        formatConverted = true;
+        committedCalculationState = valueState.withDisplay(result);
+        status = target.statusMessage;
+        publish();
+        return state;
+    }
+
+    /** One-tap status-bar angle unit cycle (DEG -> RAD -> GRAD). */
+    public CnCwUiState cycleAngleUnit() {
+        if (!poweredOn) return state;
+        settings = settings.cycleAngleUnit();
+        status = "角度单位 · " + settings.angleUnit().name();
+        publish();
+        return state;
+    }
+
+    /** Opens display format settings (Norm1/Norm2/Fix/Sci) from the status bar. */
+    public CnCwUiState openDisplayFormatSettings() {
+        if (!poweredOn) return state;
+        if (screen == CnCwScreen.SETTINGS_FORMAT) return state;
+        if (screen.isPopupMenu()) switchPopup(CnCwScreen.SETTINGS_FORMAT);
+        else openPopup(CnCwScreen.SETTINGS_FORMAT);
+        publish();
+        return state;
+    }
+
+    /** Opens the interactive calculation history list overlay. */
+    public CnCwUiState openHistory() {
+        if (!poweredOn || !screen.isApplication()) return state;
+        openPopup(CnCwScreen.HISTORY);
+        publish();
+        return state;
+    }
+
+    /** Triggers one-step edit undo directly from status bar or shortcut. */
+    public CnCwUiState triggerUndo() {
+        if (!poweredOn || !screen.isApplication() || applicationLanding
+                || workflowSession != null || undoTokens == null) return state;
+        undo();
+        publish();
+        return state;
+    }
+
+    /** Clears calculation history for the active application. */
+    public CnCwUiState clearHistory() {
+        if (!poweredOn) return state;
+        history.clear();
+        historyIndex = 0;
+        if (application != null) savedHistories.remove(application);
+        status = "已清空历史";
+        publish();
         return state;
     }
 
@@ -981,7 +1180,10 @@ public final class CnCwMachine {
                 return;
             }
             case BACK -> {
-                if (!tokens.isEmpty() || resultShown) clearExpression();
+                if (shiftArmed) {
+                    shiftArmed = false;
+                    undo();
+                } else if (!tokens.isEmpty() || resultShown) clearExpression();
                 else applicationLanding = true;
                 return;
             }
@@ -1725,6 +1927,7 @@ public final class CnCwMachine {
     private void undo() {
         if (undoTokens == null) {
             status = "没有可撤消的操作";
+            closeAllPopups();
             return;
         }
         resetStatementSequence();
@@ -1749,10 +1952,10 @@ public final class CnCwMachine {
         if (tokens.isEmpty()) return;
         applicationResult = null;
         String source = autoCloseParentheses(evaluationSource());
-            String plainSource = source.replace("\u2063", "");
-            boolean complexEvaluation = application == ApplicationMode.COMPLEX
-                    || needsComplexEvaluation(plainSource)
-                    || (hasComplexAns && plainSource.contains("Ans"));
+        String plainSource = source.replace("\u2063", "");
+        boolean complexEvaluation = application == ApplicationMode.COMPLEX
+                || containsImaginaryUnit(plainSource)
+                || (hasComplexAns && plainSource.contains("Ans"));
         errorShown = false;
         lastError = null;
         try (CalculationBudget.Scope budget = CalculationBudget.open()) {
@@ -1857,18 +2060,12 @@ public final class CnCwMachine {
                 formatted = BaseNEngine.format(value, base);
                 scalar = value;
             } else if (complexEvaluation) {
-                Map<String, ComplexValue> complexVariables = new HashMap<>();
-                for (Map.Entry<String, Double> entry : variables.entrySet()) {
-                    complexVariables.put(entry.getKey(), new ComplexValue(entry.getValue(), 0.0));
-                }
-                ComplexValue value = ComplexExpressionEngine.evaluate(plainSource, complexVariables,
-                        hasComplexAns ? complexAns
-                                : hasAns ? new ComplexValue(ans, 0.0) : ComplexValue.ZERO,
-                        settings.angleUnit());
+                ComplexValue value = evaluateComplexSource(plainSource);
                 formatted = formatComplex(value);
                 scalar = value.real();
                 complexAns = value;
-                hasComplexAns = true;
+                hasComplexAns = application == ApplicationMode.COMPLEX
+                        || value.imaginary() != 0.0;
             } else {
                 SimplificationResult simplification = simplificationCall(plainSource);
                 CoordinateCall coordinate = coordinateCall(plainSource);
@@ -1920,12 +2117,32 @@ public final class CnCwMachine {
                             + "\n余数=" + formatNumber(division.remainder())
                             : formatNumber(division.quotient());
                 } else {
-                    ScalarExpressionEngine.EvaluationResult evaluation =
-                            ScalarExpressionEngine.evaluateDetailed(source, evaluationContext());
-                    scalar = evaluation.value();
-                    exactScalar = evaluation.exactValue();
-                    formatted = forceDecimal ? formatNumber(scalar)
-                            : formatResult(scalar, exactScalar, source, false);
+                    try {
+                        ScalarExpressionEngine.EvaluationResult evaluation =
+                                ScalarExpressionEngine.evaluateDetailed(source, evaluationContext());
+                        scalar = evaluation.value();
+                        exactScalar = evaluation.exactValue();
+                        formatted = forceDecimal ? formatNumber(scalar)
+                                : formatResult(scalar, exactScalar, source, false);
+                    } catch (CalculationException domainError) {
+                        if (application == ApplicationMode.CALCULATE
+                                && isComplexDomainFallback(domainError)) {
+                            ComplexValue value;
+                            try {
+                                value = evaluateComplexSource(plainSource);
+                            } catch (RuntimeException complexFailure) {
+                                throw domainError;
+                            }
+                            complexEvaluation = true;
+                            formatted = formatComplex(value);
+                            scalar = value.real();
+                            complexAns = value;
+                            hasComplexAns = value.imaginary() != 0.0;
+                            exactScalar = null;
+                        } else {
+                            throw domainError;
+                        }
+                    }
                 }
                 if (application == ApplicationMode.BASE_N) {
                     if (!Double.isFinite(scalar) || scalar != Math.rint(scalar)
@@ -2327,15 +2544,16 @@ public final class CnCwMachine {
         applicationResult = null;
         navigation.clear();
         screen = CnCwScreen.HOME;
-        if (application != null) applicationBeforeHome = application;
+        if (application != null) {
+            applicationBeforeHome = application;
+            savedHistories.put(application, new ArrayList<>(history));
+        }
         application = null;
         activeCommandId = "";
         selectedIndex = 0;
         shiftArmed = false;
         applicationLanding = false;
         spreadsheetGrid = false;
-        history.clear();
-        historyIndex = 0;
         resetStatementSequence();
         status = "HOME";
     }
@@ -2358,6 +2576,7 @@ public final class CnCwMachine {
         resultShown = false;
         errorShown = false;
         history.clear();
+        savedHistories.clear();
         historyIndex = 0;
         resetStatementSequence();
         clearFunctionDefinitions();
@@ -2367,6 +2586,9 @@ public final class CnCwMachine {
     private void openApplication(ApplicationMode mode) {
         workflowSession = null;
         applicationResult = null;
+        if (application != null && application != mode) {
+            savedHistories.put(application, new ArrayList<>(history));
+        }
         if (applicationBeforeHome != null && applicationBeforeHome != mode) {
             // The original 991CN CW clears transient answer/verification state when
             // HOME launches another application, while MatA..MatD/VctA..VctD remain stored.
@@ -2375,6 +2597,10 @@ public final class CnCwMachine {
         }
         applicationBeforeHome = null;
         application = mode;
+        history.clear();
+        List<HistoryEntry> restored = savedHistories.get(mode);
+        if (restored != null) history.addAll(restored);
+        historyIndex = history.size();
         screen = CnCwScreen.forApplication(mode);
         selectedIndex = 0;
         navigation.clear();
@@ -2497,6 +2723,7 @@ public final class CnCwMachine {
             case VARIABLES -> insertFromMenu(variableToken(index));
             case FUNCTIONS -> activateFunctionItem(index);
             case FORMAT -> activateFormat(index);
+            case HISTORY -> activateHistoryItem(index);
             default -> back();
         }
     }
@@ -2524,6 +2751,7 @@ public final class CnCwMachine {
         exactAns = null;
         clearFunctionDefinitions();
         history.clear();
+        savedHistories.clear();
         historyIndex = 0;
         resetStatementSequence();
         spreadsheet.clearAll();
@@ -2634,14 +2862,17 @@ public final class CnCwMachine {
     }
 
     private void activateTool(int index) {
-        switch (index) {
-            case 0 -> undo();
-            case 1 -> {
+        List<CnCwCommand> items = currentMenuItems();
+        if (index < 0 || index >= items.size()) return;
+        String id = items.get(index).id();
+        switch (id) {
+            case "undo" -> undo();
+            case "simplify" -> {
                 manualSimplification = !manualSimplification;
                 closeAllPopups();
                 status = "化简 · " + (manualSimplification ? "手动" : "自动");
             }
-            case 2 -> {
+            case "verify" -> {
                 if (!supportsVerification()) return;
                 verificationMode = !verificationMode;
                 history.clear();
@@ -2651,8 +2882,54 @@ public final class CnCwMachine {
                 status = verificationMode
                         ? "运算验证开 · 输入关系式后按 EXE" : "运算验证关";
             }
+            case "history" -> openPopup(CnCwScreen.HISTORY);
+            case "percent" -> insertFromMenu(token("%", "%"));
+            case "factorial" -> insertFromMenu(token("!"));
+            case "abs" -> insertFromMenu(token("Abs(", "abs("));
             default -> { }
         }
+    }
+
+    private void activateHistoryItem(int index) {
+        if (history.isEmpty()) {
+            closeAllPopups();
+            return;
+        }
+        if (index == history.size()) {
+            history.clear();
+            historyIndex = 0;
+            if (application != null) savedHistories.remove(application);
+            closeAllPopups();
+            status = "已清空历史";
+            return;
+        }
+        int entryIndex = history.size() - 1 - index;
+        if (entryIndex < 0 || entryIndex >= history.size()) {
+            closeAllPopups();
+            return;
+        }
+        closeAllPopups();
+        applicationLanding = false;
+        historyIndex = entryIndex;
+        HistoryEntry entry = history.get(entryIndex);
+        rememberUndo();
+        tokens.clear();
+        tokens.addAll(entry.tokens);
+        cursor = tokens.size();
+        semanticCursorOverride = null;
+        clearSelection();
+        result = entry.result;
+        originalResult = entry.result;
+        formatConverted = false;
+        engineeringMode = false;
+        resultProcessDisplay = entry.processDisplay;
+        applicationResult = entry.applicationResult;
+        committedCalculationState = entry.calculationState;
+        lastExactResult = entry.calculationState.exactValue();
+        resultShown = true;
+        errorShown = false;
+        lastError = null;
+        status = "历史 " + (entryIndex + 1) + "/" + history.size();
     }
 
     private void activateFunctionItem(int index) {
@@ -2806,7 +3083,7 @@ public final class CnCwMachine {
                 case NEGATE -> token("e", "e");
                 case OPEN_PAREN, OPEN -> token("=", "=", true);
                 case CLOSE_PAREN, CLOSE -> token(",", ",");
-                case VAR_X -> token("DMS(", "dms(");
+                case VAR_X -> token("%", "%");
                 case MULTIPLY -> token("∫(", "integral(");
                 case DIVIDE -> token("d/dx(", "diff(");
                 case PI -> token("π", "pi");
@@ -3077,12 +3354,7 @@ public final class CnCwMachine {
                     command("store-e", "→E", "赋值"), command("store-f", "→F", "赋值"),
                     command("store-x", "→x", "赋值"), command("store-y", "→y", "赋值"),
                     command("store-z", "→z", "赋值"));
-            case TOOLS -> supportsVerification()
-                    ? com.codex.fx991.core.Compat.list(command("undo", "撤消", "恢复上次编辑"),
-                    command("simplify", "化简", manualSimplification ? "手动" : "自动"),
-                    command("verify", "运算验证", verificationMode ? "开" : "关"))
-                    : com.codex.fx991.core.Compat.list(command("undo", "撤消", "恢复上次编辑"),
-                    command("simplify", "化简", manualSimplification ? "手动" : "自动"));
+            case TOOLS -> toolCommands();
             case TOOLS_CONVERSION -> com.codex.fx991.core.Compat.list(
                     command("in-cm", "in → cm", "×2.54"), command("cm-in", "cm → in", "÷2.54"),
                     command("lb-kg", "lb → kg", "×0.45359237"), command("kg-lb", "kg → lb", "÷0.45359237"),
@@ -3098,8 +3370,43 @@ public final class CnCwMachine {
                     command("define-f", "定义 f(x)", functionFSource.isEmpty() ? "未定义" : functionFSource),
                     command("define-g", "定义 g(x)", functionGSource.isEmpty() ? "未定义" : functionGSource));
             case FORMAT -> formatCommands();
+            case HISTORY -> historyMenuCommands();
             default -> com.codex.fx991.core.Compat.list();
         };
+    }
+
+    private List<CnCwCommand> toolCommands() {
+        List<CnCwCommand> items = new ArrayList<>();
+        items.add(command("undo", "撤消", undoTokens == null ? "无记录" : "恢复上次编辑"));
+        items.add(command("simplify", "化简", manualSimplification ? "手动" : "自动"));
+        if (supportsVerification()) {
+            items.add(command("verify", "运算验证", verificationMode ? "开" : "关"));
+        }
+        items.add(command("history", "历史记录",
+                history.isEmpty() ? "暂无记录" : history.size() + " 条"));
+        items.add(command("percent", "%", "百分号"));
+        items.add(command("factorial", "!", "阶乘"));
+        items.add(command("abs", "Abs(", "绝对值"));
+        return com.codex.fx991.core.Compat.copyList(items);
+    }
+
+    private List<CnCwCommand> historyMenuCommands() {
+        if (history.isEmpty()) {
+            return com.codex.fx991.core.Compat.list(
+                    command("empty", "暂无历史记录", "按 EXE 计算后会自动记录"));
+        }
+        List<CnCwCommand> items = new ArrayList<>(history.size() + 1);
+        for (int i = history.size() - 1; i >= 0; i--) {
+            HistoryEntry entry = history.get(i);
+            StringBuilder expr = new StringBuilder();
+            for (Token token : entry.tokens) expr.append(token.display);
+            String label = expr.length() == 0 ? "(空)" : expr.toString();
+            String singleLineResult = entry.result == null ? ""
+                    : entry.result.replace('\n', ' ');
+            items.add(command("hist-" + i, label, "= " + singleLineResult));
+        }
+        items.add(command("clear-history", "清空历史", history.size() + " 条记录"));
+        return com.codex.fx991.core.Compat.copyList(items);
     }
 
     private List<CnCwCommand> catalogRootCommands() {
@@ -3362,6 +3669,7 @@ public final class CnCwMachine {
                 : screen.isPopupMenu() ? menus.size()
                 : applicationLanding ? modeCommands(application).size() : 1;
         if (itemCount > 0) selectedIndex = Math.min(selectedIndex, itemCount - 1);
+        FormatToggleTarget toggleTarget = computeFormatToggleTarget();
         state = new CnCwUiState(model, screen, application, selectedIndex,
                 menus, homeItems(), modeCommands(application), expression(), displayText(),
                 naturalExpression(), cursor, semanticCursorPath(), semanticSpans(),
@@ -3379,7 +3687,118 @@ public final class CnCwMachine {
                 resultShown, spreadsheetGrid, spreadsheetRow, spreadsheetColumn,
                 spreadsheetGrid ? spreadsheetCellsSnapshot() : com.codex.fx991.core.Compat.list(),
                 spreadsheetGrid ? spreadsheet.input(spreadsheetAddress()) : "",
-                navigationPath());
+                navigationPath(),
+                computeLivePreview(),
+                toggleTarget == null ? "" : toggleTarget.hint,
+                undoTokens != null,
+                history.size());
+    }
+
+    /** Computes a fast, side-effect-free live preview while editing in Calculate or Complex mode. */
+    private String computeLivePreview() {
+        if (!poweredOn || !screen.isApplication() || applicationLanding
+                || workflowSession != null || spreadsheetGrid || resultShown || errorShown
+                || verificationMode || !pendingFunctionDefinition.isEmpty() || tokens.isEmpty()) {
+            return "";
+        }
+        if (application != ApplicationMode.CALCULATE && application != ApplicationMode.COMPLEX) {
+            return "";
+        }
+        String rawSource = evaluationSource();
+        String plain = rawSource.replace("\u2063", "");
+        if (plain.isEmpty() || hasStatementOperator(rawSource)
+                || containsNonPreviewableConstruct(plain)) {
+            return "";
+        }
+        // Skip trivial plain numeric literals so typing "123" doesn't echo "= 123".
+        if (plain.matches("[+−\\-]?\\d+(?:\\.\\d*)?")) return "";
+        String source = autoCloseParentheses(rawSource);
+        String closedPlain = source.replace("\u2063", "");
+        try (CalculationBudget.Scope ignored = CalculationBudget.open(256, 20_000_000L)) {
+            boolean complex = application == ApplicationMode.COMPLEX
+                    || containsImaginaryUnit(closedPlain)
+                    || (hasComplexAns && closedPlain.contains("Ans"));
+            String preview;
+            if (complex) {
+                ComplexValue value = evaluateComplexSource(closedPlain);
+                if (!Double.isFinite(value.real()) || !Double.isFinite(value.imaginary())) return "";
+                preview = formatComplex(value);
+            } else {
+                try {
+                    ScalarExpressionEngine.EvaluationResult evaluation =
+                            ScalarExpressionEngine.evaluateDetailed(source, evaluationContext());
+                    if (!Double.isFinite(evaluation.value())) return "";
+                    preview = formatResult(evaluation.value(), evaluation.exactValue(), source, false);
+                } catch (CalculationException domainError) {
+                    if (application == ApplicationMode.CALCULATE
+                            && isComplexDomainFallback(domainError)) {
+                        ComplexValue value = evaluateComplexSource(closedPlain);
+                        if (!Double.isFinite(value.real()) || !Double.isFinite(value.imaginary())) {
+                            return "";
+                        }
+                        preview = formatComplex(value);
+                    } else {
+                        return "";
+                    }
+                }
+            }
+            if (preview == null || preview.isEmpty() || preview.contains("\n")) return "";
+            if (preview.equals(displayExpressionWithoutCursor())) return "";
+            return preview;
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    private static boolean containsNonPreviewableConstruct(String plain) {
+        String lower = plain.toLowerCase(Locale.ROOT);
+        return lower.contains("integral(") || lower.contains("diff(") || lower.contains("sum(")
+                || lower.contains("ran(") || lower.contains("ranint(")
+                || lower.contains("pol(") || lower.contains("rec(")
+                || lower.contains("simp(") || plain.contains("÷R")
+                || plain.contains("->") || plain.contains(":");
+    }
+
+    private FormatToggleTarget computeFormatToggleTarget() {
+        if (!poweredOn || !screen.isApplication() || !resultShown || errorShown
+                || applicationResult != null || result.isEmpty() || result.contains("\n")) {
+            return null;
+        }
+        if (application != ApplicationMode.CALCULATE && application != ApplicationMode.COMPLEX) {
+            return null;
+        }
+        CnCwCalculationState valueState = formatSourceState();
+        if (!valueState.isResult() || valueState.scalarValue() == null) return null;
+        ComplexValue complex = valueState.complexValue();
+        if (complex != null && complex.imaginary() != 0.0) {
+            String rect = formatComplex(complex, false);
+            String polar = formatComplex(complex, true);
+            if (rect.equals(polar)) return null;
+            if (result.equals(polar)) {
+                return new FormatToggleTarget(rect, "a+bi", "代数形式");
+            }
+            return new FormatToggleTarget(polar, "r∠θ", "极坐标形式");
+        }
+        double value = valueState.scalarValue();
+        if (!Double.isFinite(value)) return null;
+        ExactValue exact = valueState.exactValue();
+        String decimal = formatNumber(value);
+        String exactText = formatResult(value, exact, expression(), true);
+        if (exactText.equals(decimal) && value != Math.rint(value)
+                && Math.abs(value) > 1e-6 && Math.abs(value) < 1e6) {
+            Rational approx = Rational.approximate(value, 1000L, 1e-10);
+            if (!approx.isInteger() && approx.denominator().longValue() <= 1000L
+                    && Math.abs(approx.toDouble() - value) <= 1e-10 * Math.max(1.0, Math.abs(value))) {
+                exactText = settings.fractionMode() == CnCwSettings.FractionMode.MIXED
+                        ? approx.mixedString() : approx.improperString();
+            }
+        }
+        if (exactText.equals(decimal)) return null;
+        if (result.equals(decimal)) {
+            String hint = exactText.contains("/") ? "分数" : "精确";
+            return new FormatToggleTarget(exactText, hint, "精确显示");
+        }
+        return new FormatToggleTarget(decimal, "小数", "小数显示");
     }
 
     /**
@@ -4866,6 +5285,73 @@ public final class CnCwMachine {
                     continue;
                 }
             }
+            if (isRadicalTemplate(token)) {
+                RadicalBounds bounds = radicalBounds(index);
+                if (bounds != null && bounds.contentStart <= end) {
+                    int boundedEnd = Math.min(end, bounds.endExclusive);
+                    CnCwCursorPath semantic = semanticCursorPath();
+                    boolean ownsCursor = !semantic.isRootBoundary()
+                            && !semantic.childPath().isEmpty()
+                            && semantic.childPath().get(0) == index;
+                    if (isSquareRootTemplate(token)) {
+                        int contentEnd = Math.min(end, bounds.contentEnd);
+                        int contentCursor = ownsCursor
+                                && semantic.slot() != CnCwCursorPath.Slot.RADICAL_CONTENT
+                                ? -1 : renderCursor;
+                        CnCwExpressionNode content = naturalRow(bounds.contentStart, contentEnd,
+                                contentCursor);
+                        children.add(CnCwExpressionNode.compound(CnCwExpressionNode.Kind.RADICAL,
+                                com.codex.fx991.core.Compat.list(content), isTokenSelected(index)));
+                        if (content.containsCursor()) cursorHandledAt = renderCursor;
+                        index = boundedEnd;
+                        continue;
+                    }
+                    if (isFixedRootTemplate(token)) {
+                        String degreeText = token.evaluation.substring(5, token.evaluation.length() - 1);
+                        int contentEnd = Math.min(end, bounds.contentEnd);
+                        int contentCursor = ownsCursor
+                                && semantic.slot() != CnCwCursorPath.Slot.ROOT_CONTENT
+                                ? -1 : renderCursor;
+                        CnCwExpressionNode degreeNode = CnCwExpressionNode.row(
+                                com.codex.fx991.core.Compat.list(
+                                        CnCwExpressionNode.text(degreeText, isTokenSelected(index))));
+                        CnCwExpressionNode content = naturalRow(bounds.contentStart, contentEnd,
+                                contentCursor);
+                        children.add(CnCwExpressionNode.compound(CnCwExpressionNode.Kind.NTH_ROOT,
+                                com.codex.fx991.core.Compat.list(degreeNode, content),
+                                isTokenSelected(index)));
+                        if (content.containsCursor()) cursorHandledAt = renderCursor;
+                        index = boundedEnd;
+                        continue;
+                    }
+                    if (isGenericRootTemplate(token)) {
+                        int indexEnd = Math.min(end, bounds.indexEnd);
+                        int indexCursor = ownsCursor
+                                && semantic.slot() != CnCwCursorPath.Slot.ROOT_INDEX
+                                ? -1 : renderCursor;
+                        CnCwExpressionNode degreeNode = naturalRow(bounds.indexStart, indexEnd,
+                                indexCursor);
+                        CnCwExpressionNode content;
+                        if (bounds.separatorIndex >= 0 && bounds.contentStart <= end) {
+                            int contentEnd = Math.min(end, bounds.contentEnd);
+                            int contentCursor = ownsCursor
+                                    && semantic.slot() != CnCwCursorPath.Slot.ROOT_CONTENT
+                                    ? -1 : renderCursor;
+                            content = naturalRow(bounds.contentStart, contentEnd, contentCursor);
+                        } else {
+                            content = CnCwExpressionNode.row(com.codex.fx991.core.Compat.list());
+                        }
+                        children.add(CnCwExpressionNode.compound(CnCwExpressionNode.Kind.NTH_ROOT,
+                                com.codex.fx991.core.Compat.list(degreeNode, content),
+                                isTokenSelected(index)));
+                        if (degreeNode.containsCursor() || content.containsCursor()) {
+                            cursorHandledAt = renderCursor;
+                        }
+                        index = boundedEnd;
+                        continue;
+                    }
+                }
+            }
             if ("*10^(".equals(token.evaluation) && index != renderCursor) {
                 int exponentEnd = naturalExponentEnd(index + 1, end, true);
                 CnCwExpressionNode exponent = naturalRow(index + 1, exponentEnd, renderCursor);
@@ -5014,7 +5500,7 @@ public final class CnCwMachine {
                 double absolute = Math.abs(value);
                 double small = settings.displayMode() == CnCwSettings.DisplayMode.NORM_1 ? 1e-2 : 1e-9;
                 if (absolute != 0.0 && (absolute < small || absolute >= 1e10)) {
-                    text = String.format(Locale.ROOT, "%.9E", value).replaceAll("0+E", "E");
+                    text = String.format(Locale.ROOT, "%.9E", value).replaceAll("\\.?0+E", "E");
                 } else {
                     text = trimDouble(value);
                 }
@@ -5030,11 +5516,23 @@ public final class CnCwMachine {
         return formatComplex(value, settings.complexMode() == CnCwSettings.ComplexMode.POLAR);
     }
 
-    private static boolean needsComplexEvaluation(String source) {
-        if (containsImaginaryUnit(source)) return true;
-        String compact = source == null ? "" : source.replace(" ", "");
-        return compact.contains("sqrt(-") || compact.contains("root(") && compact.contains(",-" )
-                || compact.contains("^") && compact.contains("-");
+    private ComplexValue evaluateComplexSource(String plainSource) {
+        Map<String, ComplexValue> complexVariables = new HashMap<>();
+        for (Map.Entry<String, Double> entry : variables.entrySet()) {
+            complexVariables.put(entry.getKey(), new ComplexValue(entry.getValue(), 0.0));
+        }
+        return ComplexExpressionEngine.evaluate(plainSource, complexVariables,
+                hasComplexAns ? complexAns
+                        : hasAns ? new ComplexValue(ans, 0.0) : ComplexValue.ZERO,
+                settings.angleUnit());
+    }
+
+    private static boolean isComplexDomainFallback(CalculationException error) {
+        if (error == null || error.error() != CalculationError.MATH) return false;
+        String message = error.getMessage();
+        return "Square root domain".equals(message)
+                || "Complex power domain".equals(message)
+                || "Complex root domain".equals(message);
     }
 
     private static boolean containsImaginaryUnit(String source) {
@@ -5253,7 +5751,8 @@ public final class CnCwMachine {
             case CATALOG_RELATIONS -> "关系符号";
             case TOOLS -> "工具"; case TOOLS_CONVERSION -> "单位换算";
             case VARIABLES -> "变量"; case FUNCTIONS -> "f(x) / g(x)";
-            case FORMAT -> "格式"; default -> value.applicationMode() == null
+            case FORMAT -> "格式"; case HISTORY -> "历史记录";
+            default -> value.applicationMode() == null
                     ? value.name() : value.applicationMode().chineseName();
         };
     }
@@ -5342,4 +5841,5 @@ public final class CnCwMachine {
     private record SimplificationResult(long originalNumerator, long originalDenominator,
                                         long displayNumerator, long displayDenominator,
                                         boolean canContinue, double value) { }
+    private record FormatToggleTarget(String nextDisplay, String hint, String statusMessage) { }
 }

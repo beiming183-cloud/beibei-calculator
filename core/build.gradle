@@ -151,10 +151,19 @@ tasks.register('cwNumericalSafetyTest', JavaExec) {
     dependsOn tasks.named('regressionClasses')
 }
 
+tasks.register('cwUxPolishTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs UX polish, complex routing, format toggle, live preview, history and persistence checks.'
+    classpath = sourceSets.regression.runtimeClasspath
+    mainClass = 'com.codex.fx991.core.CnCwUxPolishSuite'
+    dependsOn tasks.named('regressionClasses')
+}
+
 tasks.named('check') {
     dependsOn tasks.named('cwAuditStateTest')
     dependsOn tasks.named('numericBudgetTest')
     dependsOn tasks.named('cwNumericalSafetyTest')
+    dependsOn tasks.named('cwUxPolishTest')
     dependsOn tasks.named('regressionTest')
     dependsOn tasks.named('cwRegressionTest')
     dependsOn tasks.named('cwSemanticTest')

@@ -75,7 +75,7 @@ public final class PhysicalKeyLayout {
        standalone π key on the physical model. */
     private static final Definition[][] MAIN_ROWS = {
             {
-                    key(CnCwKey.VAR_X, "x", "", Kind.FUNCTION),
+                    key(CnCwKey.VAR_X, "x", "%", Kind.FUNCTION),
                     key(CnCwKey.FRACTION, "a/b", "a b/c", Kind.FUNCTION),
                     key(CnCwKey.SQRT, "√", "³√", Kind.FUNCTION),
                     key(CnCwKey.POWER, "xʸ", "x⁻¹", Kind.FUNCTION),
@@ -122,9 +122,19 @@ public final class PhysicalKeyLayout {
 
     private final float density;
     private float viewportWidth;
+    private float topInset;
 
     public PhysicalKeyLayout(float density) {
         this.density = Math.max(0.75f, density);
+    }
+
+    /** Sets top cutout safe inset in pixels so the LCD clears camera notches. */
+    public void setTopInset(float insetPx) {
+        this.topInset = Math.max(0f, insetPx);
+    }
+
+    public float topInset() {
+        return topInset;
     }
 
     public Definition[][] mainRows() {
@@ -138,7 +148,7 @@ public final class PhysicalKeyLayout {
      */
     public RectF displayBounds(float width, float height) {
         float left = Math.max(dp(13), width * 0.04f);
-        float top = Math.max(dp(12), height * 0.02f);
+        float top = Math.max(Math.max(dp(12), height * 0.02f), topInset + dp(6));
         float lcdHeight = height * 0.22f;
         return new RectF(left, top, width - left, top + lcdHeight);
     }

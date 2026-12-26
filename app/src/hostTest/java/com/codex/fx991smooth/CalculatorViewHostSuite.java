@@ -6,8 +6,12 @@ import android.content.Context;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.view.MotionEvent;
+import com.codex.fx991.core.AngleUnit;
 import com.codex.fx991.core.cw.CnCwKey;
 import com.codex.fx991.core.cw.CnCwCursorPath;
+import com.codex.fx991.core.cw.CnCwMachine;
+import com.codex.fx991.core.cw.CnCwScreen;
+import com.codex.fx991.core.cw.CnCwSettings;
 import com.codex.fx991.core.cw.CnCwUiState;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -47,6 +51,14 @@ public final class CalculatorViewHostSuite {
         run("focus loss cancels a queued calculation", CalculatorViewHostSuite::focusCancelsEvaluation);
         run("detach stops repeat", CalculatorViewHostSuite::detachStopsRepeat);
         run("reattached view can evaluate again", CalculatorViewHostSuite::reattachEvaluates);
+        run("phone decimal default, Fix/Sci preservation, and 1-tap format toggle", CalculatorViewHostSuite::phoneDecimalDefaultAndFormatToggle);
+        run("live preview draws muted result while editing", CalculatorViewHostSuite::livePreviewDrawing);
+        run("status bar pills cycle angle, undo, open history, back, and format", CalculatorViewHostSuite::statusBarPillTaps);
+        run("popup menu and application landing support touch scroll and tap", CalculatorViewHostSuite::popupMenuTouchAndScroll);
+        run("HOME supports horizontal swipe and page badge tap", CalculatorViewHostSuite::homeHorizontalSwipeAndPageTap);
+        run("persisted state round-trips across CalculatorView restarts", CalculatorViewHostSuite::persistenceRoundTripAcrossViews);
+        run("top display cutout inset shifts LCD safely downward", CalculatorViewHostSuite::displayCutoutSafeInset);
+        run("cursor blink pauses on focus loss and natural radicals render cleanly", CalculatorViewHostSuite::cursorBlinkAndNaturalRadicals);
         if (failed > 0) throw new AssertionError(failed + " View regressions failed");
     }
 
@@ -558,6 +570,255 @@ public final class CalculatorViewHostSuite {
             String before = state(view).expression();
             Handler.advanceBy(1000);
             check(before.equals(state(view).expression()), "repeat continued after detach");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static android.graphics.Canvas drawMethod(CalculatorView view, String name) throws Exception {
+        android.graphics.Canvas canvas = new android.graphics.Canvas();
+        Method draw = CalculatorView.class.getDeclaredMethod(name, android.graphics.Canvas.class, RectF.class);
+        draw.setAccessible(true);
+        Method boundsMethod = CalculatorView.class.getDeclaredMethod("displayBounds", float.class);
+        boundsMethod.setAccessible(true);
+        RectF lcd = (RectF) boundsMethod.invoke(view, (float) view.getWidth());
+        draw.invoke(view, canvas, lcd);
+        return canvas;
+    }
+
+    private static void tapRect(CalculatorView view, RectF rect) {
+        touch(view, MotionEvent.ACTION_DOWN, rect.centerX(), rect.centerY());
+        touch(view, MotionEvent.ACTION_UP, rect.centerX(), rect.centerY());
+    }
+
+    private static void phoneDecimalDefaultAndFormatToggle() throws Exception {
+        CalculatorView view = view();
+        try {
+            check(state(view).settings().inputOutput() == CnCwSettings.InputOutput.MATH_DECIMAL,
+                    "phone CalculatorView defaults to MATH_DECIMAL");
+            paste(view, "1/3"); key(view, CnCwKey.EXE); settle(view);
+            check(state(view).result().startsWith("0.333333"),
+                    "1/3 renders decimal by default: " + state(view).result());
+            android.graphics.Canvas canvas = drawMethod(view, "drawApplicationScreen");
+            check(canvas.texts.contains("⇄ 分数"), "toggle badge drawn: " + canvas.texts);
+
+            RectF lcd = new PhysicalKeyLayout(1).displayBounds(420, 933);
+            float tapX = lcd.centerX();
+            float tapY = lcd.top + lcd.height() * 0.80f;
+            touch(view, MotionEvent.ACTION_DOWN, tapX, tapY);
+            touch(view, MotionEvent.ACTION_UP, tapX, tapY);
+            check("1/3".equals(state(view).result()),
+                    "1-tap on result band toggled to exact 1/3, got: " + state(view).result());
+            touch(view, MotionEvent.ACTION_DOWN, tapX, tapY);
+            touch(view, MotionEvent.ACTION_UP, tapX, tapY);
+            check(state(view).result().startsWith("0.333333"),
+                    "2nd tap toggled back to decimal, got: " + state(view).result());
+
+            // Verify Fix 2 trailing zeros and Sci 3 raised exponent are never stripped by View.
+            CnCwMachine machine = (CnCwMachine) field(view, "machine");
+            Field stateField = CalculatorView.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(view, machine.applySettings(state(view).settings()
+                    .withDisplay(CnCwSettings.DisplayMode.FIX, 2)));
+            key(view, CnCwKey.AC);
+            paste(view, "3"); key(view, CnCwKey.EXE); settle(view);
+            check("3.00".equals(state(view).result()), "Fix 2 result preserved: " + state(view).result());
+            android.graphics.Canvas fixCanvas = drawMethod(view, "drawApplicationScreen");
+            check(fixCanvas.texts.contains("3.00"), "Fix 2 drawn verbatim: " + fixCanvas.texts);
+
+            machine = (CnCwMachine) field(view, "machine");
+            stateField.set(view, machine.applySettings(state(view).settings()
+                    .withDisplay(CnCwSettings.DisplayMode.SCI, 3)));
+            key(view, CnCwKey.AC);
+            paste(view, "1234"); key(view, CnCwKey.EXE); settle(view);
+            android.graphics.Canvas sciCanvas = drawMethod(view, "drawApplicationScreen");
+            check(sciCanvas.texts.contains("1.23×10") && sciCanvas.texts.contains("3"),
+                    "Sci 3 drawn naturally with normalized exponent: " + sciCanvas.texts);
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void livePreviewDrawing() throws Exception {
+        CalculatorView view = view();
+        try {
+            paste(view, "125*8+45");
+            check("1045".equals(state(view).livePreview()),
+                    "live preview computed: " + state(view).livePreview());
+            android.graphics.Canvas canvas = drawMethod(view, "drawApplicationScreen");
+            check(canvas.texts.contains("= 1045"), "live preview drawn on LCD: " + canvas.texts);
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void keys(CalculatorView view, CnCwKey... sequence) throws Exception {
+        for (CnCwKey k : sequence) key(view, k);
+    }
+
+    private static void statusBarPillTaps() throws Exception {
+        CalculatorView view = view();
+        try {
+            paste(view, "2+3"); key(view, CnCwKey.EXE); settle(view);
+            keys(view, CnCwKey.DIGIT_1, CnCwKey.ADD, CnCwKey.DIGIT_2);
+            drawMethod(view, "drawApplicationScreen");
+
+            RectF angleBounds = (RectF) field(view, "statusAngleBounds");
+            RectF undoBounds = (RectF) field(view, "statusUndoBounds");
+            RectF historyBounds = (RectF) field(view, "statusHistoryBounds");
+            RectF formatBounds = (RectF) field(view, "statusFormatBounds");
+            check(!angleBounds.isEmpty() && !undoBounds.isEmpty()
+                    && !historyBounds.isEmpty() && !formatBounds.isEmpty(),
+                    "status bar pills must expose hit bounds");
+
+            tapRect(view, angleBounds);
+            check(state(view).settings().angleUnit() == AngleUnit.RAD, "angle pill DEG -> RAD");
+            tapRect(view, undoBounds);
+            check("1+".equals(state(view).expression()), "undo pill undid last edit: " + state(view).expression());
+
+            tapRect(view, historyBounds);
+            check(state(view).screen() == CnCwScreen.HISTORY, "history pill opens HISTORY overlay");
+            drawMethod(view, "drawMenuScreen");
+            RectF backBounds = (RectF) field(view, "statusBackBounds");
+            check(!backBounds.isEmpty(), "popup menu exposes status back hit zone");
+            tapRect(view, backBounds);
+            check(state(view).screen() == CnCwScreen.CALCULATE, "status back returns to CALCULATE");
+
+            drawMethod(view, "drawApplicationScreen");
+            tapRect(view, (RectF) field(view, "statusFormatBounds"));
+            check(state(view).screen() == CnCwScreen.SETTINGS_FORMAT, "format pill opens SETTINGS_FORMAT");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void popupMenuTouchAndScroll() throws Exception {
+        CalculatorView view = view();
+        try {
+            key(view, CnCwKey.TOOLS);
+            check(state(view).screen() == CnCwScreen.TOOLS, "TOOLS menu opened");
+            RectF lcd = new PhysicalKeyLayout(1).displayBounds(420, 933);
+            // Vertical drag upward scrolls menu selection without activating.
+            float x = lcd.centerX();
+            float startY = lcd.bottom - 18f;
+            touch(view, MotionEvent.ACTION_DOWN, x, startY);
+            touch(view, MotionEvent.ACTION_MOVE, x, startY - 30f);
+            touch(view, MotionEvent.ACTION_MOVE, x, startY - 60f);
+            touch(view, MotionEvent.ACTION_UP, x, startY - 60f);
+            check(state(view).screen() == CnCwScreen.TOOLS && state(view).selectedIndex() > 0,
+                    "vertical drag scrolled TOOLS menu: selected=" + state(view).selectedIndex());
+
+            // Tapping visible row 0 activates that menu item cleanly.
+            float row0Y = lcd.top + lcd.height() * 0.22f;
+            touch(view, MotionEvent.ACTION_DOWN, x, row0Y);
+            touch(view, MotionEvent.ACTION_UP, x, row0Y);
+            check(state(view).screen() == CnCwScreen.CALCULATE, "tapping popup row activated and closed menu");
+
+            // Application landing tap (Equation mode).
+            key(view, CnCwKey.HOME);
+            CnCwMachine machine = (CnCwMachine) field(view, "machine");
+            int eqIndex = -1;
+            for (int i = 0; i < state(view).homeItems().size(); i++) {
+                if ("EQUATION".equals(state(view).homeItems().get(i).id())) eqIndex = i;
+            }
+            Field stateField = CalculatorView.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(view, machine.activateHomeItem(eqIndex));
+            check(state(view).applicationLanding(), "Equation opened landing");
+            touch(view, MotionEvent.ACTION_DOWN, x, row0Y);
+            touch(view, MotionEvent.ACTION_UP, x, row0Y);
+            check(!state(view).applicationLanding(), "tapping landing row entered Equation workflow");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void homeHorizontalSwipeAndPageTap() throws Exception {
+        CalculatorView view = view();
+        try {
+            key(view, CnCwKey.HOME);
+            check(state(view).homeViewportStart() == 0, "HOME starts on page 0");
+            RectF lcd = new PhysicalKeyLayout(1).displayBounds(420, 933);
+            float y = lcd.centerY();
+            // Swipe left -> page 2.
+            touch(view, MotionEvent.ACTION_DOWN, lcd.right - 30f, y);
+            touch(view, MotionEvent.ACTION_MOVE, lcd.centerX(), y);
+            touch(view, MotionEvent.ACTION_UP, lcd.left + 40f, y);
+            check(state(view).homeViewportStart() == 6, "left swipe moved HOME to page 2");
+            // Swipe right -> page 1.
+            touch(view, MotionEvent.ACTION_DOWN, lcd.left + 40f, y);
+            touch(view, MotionEvent.ACTION_MOVE, lcd.centerX(), y);
+            touch(view, MotionEvent.ACTION_UP, lcd.right - 30f, y);
+            check(state(view).homeViewportStart() == 0, "right swipe returned HOME to page 1");
+            // Tap page badge -> flips page.
+            drawMethod(view, "drawHomeScreen");
+            RectF pageBounds = (RectF) field(view, "homePageBounds");
+            check(!pageBounds.isEmpty(), "homePageBounds populated");
+            tapRect(view, pageBounds);
+            check(state(view).homeViewportStart() == 6, "page badge tap advanced HOME to page 2");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void persistenceRoundTripAcrossViews() throws Exception {
+        Handler.reset();
+        Context shared = new Context();
+        CalculatorView v1 = new CalculatorView(shared);
+        v1.layout(0, 0, 420, 933);
+        try {
+            drawMethod(v1, "drawApplicationScreen");
+            tapRect(v1, (RectF) field(v1, "statusAngleBounds")); // DEG -> RAD
+            paste(v1, "1/4"); key(v1, CnCwKey.EXE); settle(v1);
+            v1.persistState();
+        } finally { v1.onDetachedFromWindow(); }
+
+        CalculatorView v2 = new CalculatorView(shared);
+        v2.layout(0, 0, 420, 933);
+        try {
+            check(state(v2).settings().angleUnit() == AngleUnit.RAD, "restarted view restored RAD");
+            check(Math.abs(state(v2).ans() - 0.25) < 1e-9, "restarted view restored Ans=0.25");
+            check(state(v2).historySize() == 1, "restarted view restored history");
+        } finally { v2.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void displayCutoutSafeInset() throws Exception {
+        CalculatorView view = view();
+        try {
+            Method boundsMethod = CalculatorView.class.getDeclaredMethod("displayBounds", float.class);
+            boundsMethod.setAccessible(true);
+            RectF before = (RectF) boundsMethod.invoke(view, 420f);
+            view.setTopSafeInset(60);
+            RectF after = (RectF) boundsMethod.invoke(view, 420f);
+            check(after.top >= 60f && after.top > before.top,
+                    "topSafeInset must push display below cutout: before=" + before.top + " after=" + after.top);
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void cursorBlinkAndNaturalRadicals() throws Exception {
+        CalculatorView view = view();
+        try {
+            // Cursor does not blink until window is focused.
+            Handler.advanceBy(1200);
+            check((boolean) field(view, "cursorVisible"), "cursor stays visible while unfocused");
+
+            view.onWindowFocusChanged(true);
+            Handler.advanceBy(550);
+            check(!(boolean) field(view, "cursorVisible"), "focused cursor blinked off after 550ms");
+            Handler.advanceBy(550);
+            check((boolean) field(view, "cursorVisible"), "focused cursor blinked back on");
+
+            view.onWindowFocusChanged(false);
+            Handler.advanceBy(1200);
+            check((boolean) field(view, "cursorVisible"), "focus loss stopped blink and reset cursorVisible");
+
+            // Natural radical & cube root draw paths cleanly without errors.
+            keys(view, CnCwKey.SQRT, CnCwKey.DIGIT_4);
+            android.graphics.Path path = (android.graphics.Path) field(view, "iconPath");
+            int segmentsBefore = path.segments;
+            drawMethod(view, "drawApplicationScreen");
+            check(path.segments > segmentsBefore, "natural RADICAL drew geometric radical path");
+
+            // After EXE (resultShown == true), cursor line is hidden.
+            key(view, CnCwKey.EXE); settle(view);
+            android.graphics.Canvas resultCanvas = drawMethod(view, "drawApplicationScreen");
+            check(resultCanvas.lines == 0, "cursor line hidden when resultShown is true: lines=" + resultCanvas.lines);
+
+            // Ghost auto-close paren appears while editing unclosed sin(30 and hides after EXE.
+            keys(view, CnCwKey.AC, CnCwKey.SIN, CnCwKey.DIGIT_3, CnCwKey.DIGIT_0);
+            android.graphics.Canvas editingCanvas = drawMethod(view, "drawApplicationScreen");
+            check(editingCanvas.texts.contains(")"), "ghost auto-close paren drawn while editing: " + editingCanvas.texts);
+            key(view, CnCwKey.EXE); settle(view);
+            android.graphics.Canvas doneCanvas = drawMethod(view, "drawApplicationScreen");
+            check(!doneCanvas.texts.contains(")"), "ghost paren disappears after EXE: " + doneCanvas.texts);
         } finally { view.onDetachedFromWindow(); Handler.reset(); }
     }
 
