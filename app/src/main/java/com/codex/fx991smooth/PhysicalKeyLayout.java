@@ -163,55 +163,44 @@ public final class PhysicalKeyLayout {
         List<Hit> hits = new ArrayList<>(64);
         RectF lcd = displayBounds(width, height);
         float margin = Math.max(dp(13), width * 0.04f);
-        float controlTop = lcd.bottom + width * 0.025f;
-        float controlHeight = Math.min(height * 0.15f, width * 0.40f);
+        float controlTop = lcd.bottom + width * 0.024f;
+        float controlHeight = Math.min(height * 0.146f, width * 0.39f);
         float controlBottom = controlTop + controlHeight;
-        // The X100s Pro viewport is wide enough that the old 21dp control
-        // radius made ON/HOME and the direction pad look undersized beside
-        // the function caps.  Keep the deck compact, but give it the same
-        // visual weight as the keypad on a 20:9 phone.
-        // Keep the four utility keys visually balanced with the navigation pad.
-        // The previous caps were noticeably undersized on the tall X100s Pro viewport.
-        float radius = clamp(Math.min(dp(25), width * 0.060f), dp(17), dp(32));
+        float radius = clamp(Math.min(dp(24.5f), width * 0.058f), dp(17), dp(31));
 
-        // Left-side controls form one deliberate 2x2 module.  They are about
-        // one quarter larger than the previous caps, while the d-pad and
-        // right page rocker keep their established proportions.
-        float utilityRadius = radius * 1.24f;
+        // Left-side controls form a balanced 2x2 module aligned with the D-pad plate.
+        float utilityRadius = radius * 1.22f;
         float utilityLeftX = margin + utilityRadius;
         float utilityRightX = margin + utilityRadius * 3.04f;
         addCircle(hits, key(CnCwKey.ON, "ON", "", Kind.CONTROL),
-                utilityLeftX, controlTop + controlHeight * 0.29f, utilityRadius * 2f);
-        addCircle(hits, key(CnCwKey.HOME, "⌂", "主屏", Kind.CONTROL),
-                utilityRightX, controlTop + controlHeight * 0.29f, utilityRadius * 2f);
-        addCircle(hits, key(CnCwKey.SETTINGS, "≡", "设置", Kind.CONTROL),
-                utilityLeftX, controlTop + controlHeight * 0.74f, utilityRadius * 2f);
-        addCircle(hits, key(CnCwKey.BACK, "↩", "返回", Kind.CONTROL),
-                utilityRightX, controlTop + controlHeight * 0.74f, utilityRadius * 2f);
+                utilityLeftX, controlTop + controlHeight * 0.27f, utilityRadius * 2f);
+        addCircle(hits, key(CnCwKey.HOME, "主屏", "", Kind.CONTROL),
+                utilityRightX, controlTop + controlHeight * 0.27f, utilityRadius * 2f);
+        addCircle(hits, key(CnCwKey.SETTINGS, "设置", "", Kind.CONTROL),
+                utilityLeftX, controlTop + controlHeight * 0.73f, utilityRadius * 2f);
+        addCircle(hits, key(CnCwKey.BACK, "返回", "撤消", Kind.CONTROL),
+                utilityRightX, controlTop + controlHeight * 0.73f, utilityRadius * 2f);
 
-        // Direction pad is the interaction centre, not a tiny afterthought.
-        // Balance its horizontal breathing room against the actual neighboring
-        // touch modules instead of pinning it to a fixed percentage of screen width.
-        // Using the midpoint between the 2x2 utility block's right edge and the
-        // page rocker's left edge keeps both gaps equal as the viewport changes.
+        // Direction pad sits horizontally centered between the 2x2 utility block
+        // and the page rocker, with vertical bounds matched to the deck height.
         float utilityModuleRight = utilityRightX + utilityRadius;
-        float rockerModuleLeft = width - margin - radius * 2f;
+        float rockerRadius = radius * 0.88f;
+        float rockerModuleLeft = width - margin - rockerRadius * 2f;
         float dpadX = (utilityModuleRight + rockerModuleLeft) * 0.5f;
-        float dpadY = controlTop + controlHeight * 0.52f;
-        float d = radius * 1.56f;
-        float offset = d * 1.35f;
+        float dpadY = controlTop + controlHeight * 0.50f;
+        float d = radius * 1.46f;
+        float offset = d * 1.30f;
         addCircle(hits, circle(CnCwKey.OK, "OK", "", Kind.OK), dpadX, dpadY, d);
         addCircle(hits, circle(CnCwKey.LEFT, "‹", "", Kind.NAV), dpadX - offset, dpadY, d);
         addCircle(hits, circle(CnCwKey.RIGHT, "›", "", Kind.NAV), dpadX + offset, dpadY, d);
         addCircle(hits, circle(CnCwKey.UP, "↑", "", Kind.NAV), dpadX, dpadY - offset, d);
         addCircle(hits, circle(CnCwKey.DOWN, "↓", "", Kind.NAV), dpadX, dpadY + offset, d);
 
-        // The right rocker is for page/list scrolling; directory and tools
-        // live in the context row below, as on the physical unit.
-        addCircle(hits, circle(CnCwKey.PAGE_UP, "↑", "翻页", Kind.CONTROL),
-                width - margin - radius, controlTop + controlHeight * 0.29f, radius * 2f);
-        addCircle(hits, circle(CnCwKey.PAGE_DOWN, "↓", "翻页", Kind.CONTROL),
-                width - margin - radius, controlTop + controlHeight * 0.74f, radius * 2f);
+        // Right page rocker: sleeker pill matched to the utility block's height.
+        addCircle(hits, circle(CnCwKey.PAGE_UP, "↑", "", Kind.CONTROL),
+                width - margin - rockerRadius, controlTop + controlHeight * 0.27f, rockerRadius * 2f);
+        addCircle(hits, circle(CnCwKey.PAGE_DOWN, "↓", "", Kind.CONTROL),
+                width - margin - rockerRadius, controlTop + controlHeight * 0.73f, rockerRadius * 2f);
 
         // Context row: larger, evenly spaced, and visually distinct from math.
         float contextTop = controlBottom + width * 0.022f;
@@ -281,7 +270,7 @@ public final class PhysicalKeyLayout {
         if (definition.kind == Kind.NUMBER || definition.kind == Kind.FUNCTION
                 || definition.kind == Kind.OPERATOR || definition.kind == Kind.ACTION
                 || definition.kind == Kind.EXECUTE) {
-            centerY += dp(8);
+            centerY += dp(1.5f);
         }
         centerY = clamp(centerY, touch.top + visualHeight * 0.5f,
                 touch.bottom - visualHeight * 0.5f);

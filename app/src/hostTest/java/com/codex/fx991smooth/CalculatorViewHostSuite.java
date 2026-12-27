@@ -51,7 +51,7 @@ public final class CalculatorViewHostSuite {
         run("focus loss cancels a queued calculation", CalculatorViewHostSuite::focusCancelsEvaluation);
         run("detach stops repeat", CalculatorViewHostSuite::detachStopsRepeat);
         run("reattached view can evaluate again", CalculatorViewHostSuite::reattachEvaluates);
-        run("phone decimal default, Fix/Sci preservation, and 1-tap format toggle", CalculatorViewHostSuite::phoneDecimalDefaultAndFormatToggle);
+        run("Casio MathI/MathO default, clean LCD without floating badge, and FORMAT menu/toggle", CalculatorViewHostSuite::casioDefaultAndFormatKey);
         run("live preview draws muted result while editing", CalculatorViewHostSuite::livePreviewDrawing);
         run("status bar pills cycle angle, undo, open history, back, and format", CalculatorViewHostSuite::statusBarPillTaps);
         run("popup menu and application landing support touch scroll and tap", CalculatorViewHostSuite::popupMenuTouchAndScroll);
@@ -59,6 +59,7 @@ public final class CalculatorViewHostSuite {
         run("persisted state round-trips across CalculatorView restarts", CalculatorViewHostSuite::persistenceRoundTripAcrossViews);
         run("top display cutout inset shifts LCD safely downward", CalculatorViewHostSuite::displayCutoutSafeInset);
         run("cursor blink pauses on focus loss and natural radicals render cleanly", CalculatorViewHostSuite::cursorBlinkAndNaturalRadicals);
+        run("narrow selection tap opens clipboard menu and inequality hides raw workflow tokens", CalculatorViewHostSuite::narrowSelectionTapAndWorkflowClipboard);
         if (failed > 0) throw new AssertionError(failed + " View regressions failed");
     }
 
@@ -589,34 +590,63 @@ public final class CalculatorViewHostSuite {
         touch(view, MotionEvent.ACTION_UP, rect.centerX(), rect.centerY());
     }
 
-    private static void phoneDecimalDefaultAndFormatToggle() throws Exception {
+    private static void casioDefaultAndFormatKey() throws Exception {
         CalculatorView view = view();
         try {
-            check(state(view).settings().inputOutput() == CnCwSettings.InputOutput.MATH_DECIMAL,
-                    "phone CalculatorView defaults to MATH_DECIMAL");
+            check(state(view).settings().inputOutput() == CnCwSettings.InputOutput.MATH_MATH,
+                    "CalculatorView defaults to Casio MATH_MATH");
             paste(view, "1/3"); key(view, CnCwKey.EXE); settle(view);
-            check(state(view).result().startsWith("0.333333"),
-                    "1/3 renders decimal by default: " + state(view).result());
-            android.graphics.Canvas canvas = drawMethod(view, "drawApplicationScreen");
-            check(canvas.texts.contains("⇄ 分数"), "toggle badge drawn: " + canvas.texts);
-
-            RectF lcd = new PhysicalKeyLayout(1).displayBounds(420, 933);
-            float tapX = lcd.centerX();
-            float tapY = lcd.top + lcd.height() * 0.80f;
-            touch(view, MotionEvent.ACTION_DOWN, tapX, tapY);
-            touch(view, MotionEvent.ACTION_UP, tapX, tapY);
             check("1/3".equals(state(view).result()),
-                    "1-tap on result band toggled to exact 1/3, got: " + state(view).result());
-            touch(view, MotionEvent.ACTION_DOWN, tapX, tapY);
-            touch(view, MotionEvent.ACTION_UP, tapX, tapY);
-            check(state(view).result().startsWith("0.333333"),
-                    "2nd tap toggled back to decimal, got: " + state(view).result());
+                    "1/3 renders exact stacked fraction by default: " + state(view).result());
+            android.graphics.Canvas canvas = drawMethod(view, "drawApplicationScreen");
+            check(canvas.texts.stream().noneMatch(t -> t.contains("⇄")),
+                    "no redundant floating toggle badge on LCD: " + canvas.texts);
 
-            // Verify Fix 2 trailing zeros and Sci 3 raised exponent are never stripped by View.
+            // FORMAT key opens Casio format menu; pressing FORMAT again quick-toggles exact <-> decimal.
+            key(view, CnCwKey.FORMAT);
+            check(state(view).screen() == CnCwScreen.FORMAT && !state(view).menuItems().isEmpty(),
+                    "FORMAT key opens populated format popup");
+            key(view, CnCwKey.FORMAT);
+            check(state(view).screen() == CnCwScreen.CALCULATE
+                            && state(view).result().startsWith("0.333333"),
+                    "second FORMAT press quick-toggled to decimal, got: " + state(view).result());
+
+            // Pressing FORMAT on an empty or error screen must never open a blank popup trap.
+            key(view, CnCwKey.AC);
+            key(view, CnCwKey.FORMAT);
+            check(state(view).screen() == CnCwScreen.CALCULATE,
+                    "FORMAT on blank editor must not trap user in empty popup");
+            paste(view, "1+"); key(view, CnCwKey.EXE); settle(view);
+            check(state(view).calculationState().isError(), "1+ produces Syntax ERROR");
+            key(view, CnCwKey.FORMAT);
+            check(state(view).screen() == CnCwScreen.CALCULATE,
+                    "FORMAT on Syntax ERROR must not trap user in empty popup");
+
+            // Structured TEXT workflow outcomes (e.g. Inequality) must never draw serialized comma input.
+            key(view, CnCwKey.HOME);
             CnCwMachine machine = (CnCwMachine) field(view, "machine");
             Field stateField = CalculatorView.class.getDeclaredField("state");
             stateField.setAccessible(true);
+            int ineqIdx = -1;
+            for (int i = 0; i < state(view).homeItems().size(); i++) {
+                if ("INEQUALITY".equals(state(view).homeItems().get(i).id())) ineqIdx = i;
+            }
+            stateField.set(view, machine.activateHomeItem(ineqIdx));
+            key(view, CnCwKey.OK); // quadratic inequality
+            keys(view, CnCwKey.OK, CnCwKey.DIGIT_1, CnCwKey.OK, CnCwKey.DIGIT_0, CnCwKey.OK,
+                    CnCwKey.NEGATE, CnCwKey.DIGIT_1, CnCwKey.EXE);
+            settle(view);
+            android.graphics.Canvas ineqCanvas = drawMethod(view, "drawApplicationScreen");
+            check(ineqCanvas.texts.stream().noneMatch(t -> t.contains("1,1,0")),
+                    "inequality result must not leak serialized comma tokens: " + ineqCanvas.texts);
+            check(ineqCanvas.texts.stream().anyMatch(t -> t.contains("二次不等式")),
+                    "inequality result shows clean workflow title: " + ineqCanvas.texts);
+
+            // Return to Calculate and verify Fix 2 trailing zeros and Sci 3 raised exponent.
+            key(view, CnCwKey.ON);
+            machine = (CnCwMachine) field(view, "machine");
             stateField.set(view, machine.applySettings(state(view).settings()
+                    .withInputOutput(CnCwSettings.InputOutput.MATH_DECIMAL)
                     .withDisplay(CnCwSettings.DisplayMode.FIX, 2)));
             key(view, CnCwKey.AC);
             paste(view, "3"); key(view, CnCwKey.EXE); settle(view);
@@ -819,6 +849,71 @@ public final class CalculatorViewHostSuite {
             key(view, CnCwKey.EXE); settle(view);
             android.graphics.Canvas doneCanvas = drawMethod(view, "drawApplicationScreen");
             check(!doneCanvas.texts.contains(")"), "ghost paren disappears after EXE: " + doneCanvas.texts);
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void narrowSelectionTapAndWorkflowClipboard() throws Exception {
+        CalculatorView view = view();
+        try {
+            paste(view, "sin(30)+123456");
+            drawMethod(view, "drawApplicationScreen");
+            RectF lcd = new PhysicalKeyLayout(1).displayBounds(420, 933);
+            CnCwMachine machine = (CnCwMachine) field(view, "machine");
+            Method pathForBoundary = CalculatorView.class.getDeclaredMethod("semanticSelectionPathForBoundary", int.class);
+            pathForBoundary.setAccessible(true);
+            Method boundaryX = CalculatorView.class.getDeclaredMethod("displaySemanticBoundaryX", CnCwCursorPath.class);
+            boundaryX.setAccessible(true);
+            float x1 = (float) boundaryX.invoke(view, pathForBoundary.invoke(view, 1));
+            float x3 = (float) boundaryX.invoke(view, pathForBoundary.invoke(view, 3));
+            float midX = (x1 + x3) * 0.5f;
+            float tapY = lcd.top + 35f;
+
+            // Long-press on "30" selects "30".
+            touch(view, MotionEvent.ACTION_DOWN, midX, tapY);
+            Handler.advanceBy(360);
+            touch(view, MotionEvent.ACTION_UP, midX, tapY);
+            check("30".equals(machine.selectedExpression()), "expected selectedExpression=30, got " + machine.selectedExpression());
+
+            // Narrow tap inside selected "30" (within handleXSlop=28dp) must open clipboard dialog instead of being swallowed.
+            android.app.AlertDialog.items = null;
+            touch(view, MotionEvent.ACTION_DOWN, midX, tapY);
+            touch(view, MotionEvent.ACTION_UP, midX, tapY);
+            check(android.app.AlertDialog.items != null, "tapping narrow selection did not open clipboard dialog");
+            java.util.List<String> items = java.util.Arrays.stream(android.app.AlertDialog.items)
+                    .map(CharSequence::toString).toList();
+            check(items.contains("复制选区") && items.contains("剪切选区") && items.contains("粘贴替换"),
+                    "unexpected selection menu items: " + items);
+
+            // Dragging the right boundary handle >5dp expands selection without opening the clipboard dialog.
+            android.app.AlertDialog.items = null;
+            float xEnd = (float) boundaryX.invoke(view, pathForBoundary.invoke(view, 6));
+            touch(view, MotionEvent.ACTION_DOWN, x3, tapY);
+            touch(view, MotionEvent.ACTION_MOVE, x3 + 12f, tapY);
+            touch(view, MotionEvent.ACTION_MOVE, xEnd, tapY);
+            touch(view, MotionEvent.ACTION_UP, xEnd, tapY);
+            check(android.app.AlertDialog.items == null, "handle drag must not open clipboard dialog");
+            check(state(view).selectionEnd() > 3, "handle drag must expand selectionEnd, got " + state(view).selectionEnd());
+
+            // Long-pressing workflow cell opens workflow cell clipboard menu.
+            key(view, CnCwKey.HOME);
+            int ineqIdx = -1;
+            for (int i = 0; i < state(view).homeItems().size(); i++) {
+                if ("INEQUALITY".equals(state(view).homeItems().get(i).id())) ineqIdx = i;
+            }
+            Field stateField = CalculatorView.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(view, machine.activateHomeItem(ineqIdx));
+            keys(view, CnCwKey.DOWN, CnCwKey.DOWN, CnCwKey.OK);
+            check(state(view).hasWorkflowInput(), "inequality workflow not opened");
+
+            android.app.AlertDialog.items = null;
+            touch(view, MotionEvent.ACTION_DOWN, lcd.centerX(), lcd.centerY());
+            Handler.advanceBy(400);
+            touch(view, MotionEvent.ACTION_UP, lcd.centerX(), lcd.centerY());
+            check(android.app.AlertDialog.items != null, "workflow cell long-press did not open menu");
+            java.util.List<String> cellItems = java.util.Arrays.stream(android.app.AlertDialog.items)
+                    .map(CharSequence::toString).toList();
+            check(cellItems.contains("粘贴"), "workflow cell menu missing paste: " + cellItems);
         } finally { view.onDetachedFromWindow(); Handler.reset(); }
     }
 

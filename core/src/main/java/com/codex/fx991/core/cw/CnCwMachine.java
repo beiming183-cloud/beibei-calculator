@@ -311,10 +311,18 @@ public final class CnCwMachine {
             if ("Ans".equals(token.evaluation) && ansSource != null && !ansSource.isBlank()) {
                 out.append('(').append(ansSource).append(')');
             } else {
-                out.append(token.display);
+                out.append(readableTokenText(token));
             }
         }
         return out.toString();
+    }
+
+    private static String readableTokenText(Token token) {
+        if (token == null) return "";
+        if (isFractionTemplate(token)) return "/";
+        if ("√[ ](".equals(token.display)) return "root(";
+        if ("(−)".equals(token.display)) return "−";
+        return token.display;
     }
 
     /**
@@ -665,13 +673,18 @@ public final class CnCwMachine {
      */
     public int pasteExpression(String text) {
         if (!poweredOn || !screen.isApplication() || applicationLanding || text == null) return 0;
-        List<Token> imported = parsePastedTokens(text);
+        boolean allowThousandsGrouping = workflowSession != null || !isStructuredWorkflow(application);
+        String normalized = normalizeExternalClipboardText(text, allowThousandsGrouping);
+        List<Token> imported = parsePastedTokens(normalized);
         if (imported == null) return -1;
         if (imported.isEmpty()) return 0;
 
         // Treat one system paste as one editor mutation.  This also makes undo
         // restore the entire pre-paste expression instead of only the last char.
         rememberUndo();
+        if (!selectionActive() && !resultShown) {
+            sealExitedRadicalsAtRootCursor();
+        }
         semanticCursorOverride = null;
         resetStatementSequence();
         formatConverted = false;
@@ -703,6 +716,170 @@ public final class CnCwMachine {
         return imported.size();
     }
 
+    /** Normalizes external clipboard strings (mixed numbers, superscripts, thousands commas, full-width symbols). */
+    private static String normalizeExternalClipboardText(String raw, boolean allowThousandsGrouping) {
+        if (raw == null) return "";
+        String s = raw.replace("│", "").replace("▌", "").replace("\u2063", "").trim();
+        if (s.isEmpty()) return "";
+
+        StringBuilder mapped = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '０' && c <= '９') mapped.append((char) ('0' + (c - '０')));
+            else if (c == '＋') mapped.append('+');
+            else if (c == '－' || c == '–' || c == '—') mapped.append('−');
+            else if (c == '＊' || c == '·' || c == '⋅') mapped.append('×');
+            else if (c == '／') mapped.append('/');
+            else if (c == '（') mapped.append('(');
+            else if (c == '）') mapped.append(')');
+            else if (c == '＝') mapped.append('=');
+            else if (c == '．') mapped.append('.');
+            else if (c == '，') mapped.append(',');
+            else if (c == '½') mapped.append("(1/2)");
+            else if (c == '⅓') mapped.append("(1/3)");
+            else if (c == '⅔') mapped.append("(2/3)");
+            else if (c == '¼') mapped.append("(1/4)");
+            else if (c == '¾') mapped.append("(3/4)");
+            else mapped.append(c);
+        }
+        s = mapped.toString().trim();
+        if (s.startsWith("=") && s.length() > 1) s = s.substring(1).trim();
+        if (s.endsWith("=") && s.length() > 1 && s.indexOf('=') == s.length() - 1) {
+            s = s.substring(0, s.length() - 1).trim();
+        }
+        s = s.replace("a/b", "/").replace("√[ ](", "root(").replace("(−)", "−");
+
+        // Preserve mixed numbers such as "3 1/4" before whitespace stripping turns them into "31/4".
+        s = java.util.regex.Pattern
+                .compile("(?<![0-9A-Za-z._])(\\d+)\\s+(\\d+)\\s*/\\s*(\\d+)(?![0-9A-Za-z._])")
+                .matcher(s)
+                .replaceAll("mixed($1,$2,$3)");
+
+        // Convert Unicode superscript runs (e.g. 1.23×10⁻⁴, 2¹⁰, x⁴) while preserving standalone ², ³, and ⁻¹.
+        s = convertUnicodeSuperscripts(s);
+
+        if (allowThousandsGrouping && s.indexOf(',') >= 0) {
+            s = stripTopLevelThousandsCommas(s);
+        }
+        return s;
+    }
+
+    private static String convertUnicodeSuperscripts(String input) {
+        StringBuilder out = new StringBuilder(input.length() + 8);
+        int i = 0;
+        while (i < input.length()) {
+            char c = input.charAt(i);
+            if (!isUnicodeSuperscriptChar(c)) {
+                out.append(c);
+                i++;
+                continue;
+            }
+            int end = i;
+            while (end < input.length() && isUnicodeSuperscriptChar(input.charAt(end))) end++;
+            String run = input.substring(i, end);
+            if ("²".equals(run) || "³".equals(run) || "⁻¹".equals(run)) {
+                out.append(run);
+                i = end;
+                continue;
+            }
+            StringBuilder ascii = new StringBuilder(run.length());
+            boolean hasDigit = false;
+            boolean valid = true;
+            for (int k = 0; k < run.length(); k++) {
+                char sc = run.charAt(k);
+                int d = unicodeSuperscriptDigit(sc);
+                if (d >= 0) {
+                    ascii.append((char) ('0' + d));
+                    hasDigit = true;
+                } else if ((sc == '⁻' || sc == '⁺') && k == 0) {
+                    if (sc == '⁻') ascii.append('-');
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && hasDigit) {
+                out.append("^(").append(ascii).append(')');
+            } else {
+                out.append(run);
+            }
+            i = end;
+        }
+        return out.toString();
+    }
+
+    private static boolean isUnicodeSuperscriptChar(char c) {
+        return c == '⁻' || c == '⁺' || unicodeSuperscriptDigit(c) >= 0;
+    }
+
+    private static int unicodeSuperscriptDigit(char c) {
+        return switch (c) {
+            case '⁰' -> 0; case '¹' -> 1; case '²' -> 2; case '³' -> 3; case '⁴' -> 4;
+            case '⁵' -> 5; case '⁶' -> 6; case '⁷' -> 7; case '⁸' -> 8; case '⁹' -> 9;
+            default -> -1;
+        };
+    }
+
+    private static String stripTopLevelThousandsCommas(String input) {
+        StringBuilder out = new StringBuilder(input.length());
+        int depth = 0;
+        int i = 0;
+        while (i < input.length()) {
+            char c = input.charAt(i);
+            if (c == '(') {
+                depth++;
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (c == ')') {
+                if (depth > 0) depth--;
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (depth == 0 && Character.isDigit(c)) {
+                int start = i;
+                int digits = 0;
+                while (i < input.length() && Character.isDigit(input.charAt(i))) {
+                    i++;
+                    digits++;
+                }
+                if (digits >= 1 && digits <= 3 && i < input.length() && input.charAt(i) == ',') {
+                    int probe = i;
+                    int groups = 0;
+                    while (probe < input.length() && input.charAt(probe) == ',') {
+                        if (probe + 3 >= input.length()) { groups = 0; break; }
+                        if (!Character.isDigit(input.charAt(probe + 1))
+                                || !Character.isDigit(input.charAt(probe + 2))
+                                || !Character.isDigit(input.charAt(probe + 3))) {
+                            groups = 0;
+                            break;
+                        }
+                        if (probe + 4 < input.length() && Character.isDigit(input.charAt(probe + 4))) {
+                            groups = 0;
+                            break;
+                        }
+                        probe += 4;
+                        groups++;
+                    }
+                    if (groups > 0) {
+                        for (int k = start; k < probe; k++) {
+                            if (input.charAt(k) != ',') out.append(input.charAt(k));
+                        }
+                        i = probe;
+                        continue;
+                    }
+                }
+                out.append(input, start, i);
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
     /** Returns null rather than partially importing text whose semantics are unknown. */
     private List<Token> parsePastedTokens(String text) {
         String source = text.replace("│", "").replace("▌", "").trim();
@@ -723,16 +900,21 @@ public final class CnCwMachine {
             }
 
             // Preserve scientific E notation as one evaluator token.  Without
-            // this, 1E3 would be misread as 1 * variable-E * 3.
+            // this, 1E3 would be misread as 1 * variable-E * 3.  Lowercase 'e'
+            // is Euler's constant in expressions like "2e+1" or "2e-1", so only
+            // treat lowercase 'e' as scientific notation for float literals or
+            // multi-digit negative exponents (e.g. 1.5e-3, 1e-10).
             if (Character.isDigit(value) || value == '.') {
                 int numberEnd = index;
                 boolean hasDigit = false;
+                boolean hasDot = false;
                 while (numberEnd < source.length()) {
                     char number = source.charAt(numberEnd);
                     if (Character.isDigit(number)) {
                         hasDigit = true;
                         numberEnd++;
                     } else if (number == '.') {
+                        hasDot = true;
                         numberEnd++;
                     } else {
                         break;
@@ -740,15 +922,25 @@ public final class CnCwMachine {
                 }
                 if (hasDigit && numberEnd < source.length()
                         && (source.charAt(numberEnd) == 'E' || source.charAt(numberEnd) == 'e')) {
+                    char expChar = source.charAt(numberEnd);
                     int exponentEnd = numberEnd + 1;
+                    char signChar = 0;
                     if (exponentEnd < source.length()
                             && (source.charAt(exponentEnd) == '+'
                             || source.charAt(exponentEnd) == '-'
-                            || source.charAt(exponentEnd) == '−')) exponentEnd++;
+                            || source.charAt(exponentEnd) == '−')) {
+                        signChar = source.charAt(exponentEnd);
+                        exponentEnd++;
+                    }
                     int exponentDigits = exponentEnd;
                     while (exponentEnd < source.length()
                             && Character.isDigit(source.charAt(exponentEnd))) exponentEnd++;
-                    if (exponentEnd > exponentDigits) {
+                    int expDigitCount = exponentEnd - exponentDigits;
+                    boolean treatAsScientific = expDigitCount > 0
+                            && (expChar == 'E'
+                            || hasDot
+                            || ((signChar == '-' || signChar == '−') && expDigitCount >= 2));
+                    if (treatAsScientific) {
                         String literal = source.substring(index, exponentEnd).replace('−', '-');
                         imported.add(token(literal, literal));
                         index = exponentEnd;
@@ -848,6 +1040,8 @@ public final class CnCwMachine {
                 {">=", "≥", ">=", "binary"},
                 {"!=", "≠", "!=", "binary"},
                 {"->", "→", "->", "binary"},
+                {"÷R", "÷R", "÷R", "binary"},
+                {"÷r", "÷R", "÷R", "binary"},
                 {"⁻¹", "⁻¹", "^(-1)"}
         };
         for (String[] spelling : spellings) {
@@ -1090,7 +1284,16 @@ public final class CnCwMachine {
             case TOOLS -> switchPopup(CnCwScreen.TOOLS);
             case VARIABLE -> switchPopup(CnCwScreen.VARIABLES);
             case FUNCTION -> switchPopup(CnCwScreen.FUNCTIONS);
-            case FORMAT -> switchPopup(CnCwScreen.FORMAT);
+            case FORMAT -> {
+                if (screen == CnCwScreen.FORMAT) {
+                    closeAllPopups();
+                    if (resultShown && !errorShown && computeFormatToggleTarget() != null) {
+                        toggleResultFormat();
+                    }
+                } else if (resultShown && !errorShown && !formatCommands().isEmpty()) {
+                    switchPopup(CnCwScreen.FORMAT);
+                }
+            }
             default -> { }
         }
     }
@@ -1174,9 +1377,15 @@ public final class CnCwMachine {
             case FUNCTION -> { openPopup(CnCwScreen.FUNCTIONS); return; }
             case FORMAT -> {
                 // On the 991 keycap Ans is the SHIFT legend of the format
-                // key.  The unshifted key opens the format overlay.
-                if (shiftArmed) insertKey(CnCwKey.ANS);
-                else openPopup(CnCwScreen.FORMAT);
+                // key.  The unshifted key opens the format overlay only when
+                // a result is currently displayed and convertible (Casio CW parity).
+                if (shiftArmed) {
+                    insertKey(CnCwKey.ANS);
+                } else if (resultShown && !errorShown && !formatCommands().isEmpty()) {
+                    openPopup(CnCwScreen.FORMAT);
+                } else if (!errorShown) {
+                    status = "尚无可转换的结果";
+                }
                 return;
             }
             case BACK -> {
@@ -1228,7 +1437,9 @@ public final class CnCwMachine {
 
         switch (key) {
             case LEFT -> {
-                if (shiftArmed) {
+                if (resultShown && !errorShown && !selectionActive() && !shiftArmed) {
+                    setRootCursor(tokens.size());
+                } else if (shiftArmed) {
                     semanticCursorOverride = null;
                     extendSelection(-1);
                 } else {
@@ -1250,7 +1461,9 @@ public final class CnCwMachine {
                 lastError = null;
             }
             case RIGHT -> {
-                if (shiftArmed) {
+                if (resultShown && !errorShown && !selectionActive() && !shiftArmed) {
+                    setRootCursor(0);
+                } else if (shiftArmed) {
                     semanticCursorOverride = null;
                     extendSelection(1);
                 } else {
@@ -1623,21 +1836,31 @@ public final class CnCwMachine {
     }
 
     private void insertKey(CnCwKey key) {
-        Token token = shiftArmed && key == CnCwKey.PI && application == ApplicationMode.COMPLEX
-                ? token("i") : tokenFor(key, shiftArmed);
+        boolean shifted = shiftArmed;
+        Token token = shifted && key == CnCwKey.PI && application == ApplicationMode.COMPLEX
+                ? token("i") : tokenFor(key, shifted);
         shiftArmed = false;
         if (token == null) return;
+        boolean fractionTemplate = !shifted && key == CnCwKey.FRACTION;
+        boolean powerTemplate = !shifted && key == CnCwKey.POWER;
+        boolean continuesFromAns = (token.binary && !fractionTemplate) || isPostfixAnsContinuation(token);
+
+        rememberUndo();
+        if (!")".equals(token.evaluation)) {
+            sealExitedRadicalsAtRootCursor();
+        }
+        CnCwCursorPath activeSlotPath = (!resultShown && !selectionActive())
+                ? semanticCursorPath() : null;
         semanticCursorOverride = null;
         resetStatementSequence();
         formatConverted = false;
         engineeringMode = false;
         originalResult = "";
 
-        rememberUndo();
         if (prepareContinuousVerification(token)) return;
         deleteSelectionIfPresent();
         if (resultShown) {
-            if (token.binary && hasAns) {
+            if (continuesFromAns && hasAns) {
                 tokens.clear();
                 tokens.add(new Token("Ans", "Ans", false));
                 cursor = 1;
@@ -1645,19 +1868,51 @@ public final class CnCwMachine {
                 tokens.clear();
                 cursor = 0;
             }
+            activeSlotPath = null;
         }
-        if (token.binary && cursor == 0 && hasAns) {
+        if (continuesFromAns && tokens.isEmpty() && hasAns) {
             tokens.add(new Token("Ans", "Ans", false));
             cursor = 1;
+            activeSlotPath = null;
         }
-        if (token.binary && cursor > 0 && tokens.get(cursor - 1).binary) {
-            tokens.set(cursor - 1, token);
+        if (activeSlotPath != null && !activeSlotPath.isRootBoundary()) {
+            wrapTemplateSlotIfNeeded(activeSlotPath, token, fractionTemplate, powerTemplate);
+        }
+        int insertedIndex;
+        if (token.binary && !fractionTemplate && !powerTemplate
+                && !"-".equals(token.evaluation)
+                && cursor > 0 && tokens.get(cursor - 1).binary
+                && !isFractionTemplate(tokens.get(cursor - 1))
+                && !isPowerTemplate(tokens.get(cursor - 1))) {
+            insertedIndex = cursor - 1;
+            tokens.set(insertedIndex, token);
         } else if (overwriteMode && cursor < tokens.size() && !token.binary) {
-            tokens.set(cursor, token);
+            insertedIndex = cursor;
+            tokens.set(insertedIndex, token);
             cursor++;
         } else {
-            tokens.add(cursor, token);
+            insertedIndex = cursor;
+            tokens.add(insertedIndex, token);
             cursor++;
+        }
+        if (fractionTemplate) {
+            FractionBounds bounds = fractionBounds(insertedIndex);
+            if (bounds != null) {
+                if (bounds.numeratorStart == insertedIndex) {
+                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR, 0);
+                } else {
+                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_DENOMINATOR, 0);
+                }
+            }
+        } else if (powerTemplate) {
+            PowerBounds bounds = powerBounds(insertedIndex);
+            if (bounds != null) {
+                if (bounds.baseStart == insertedIndex) {
+                    setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_BASE, 0);
+                } else {
+                    setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT, 0);
+                }
+            }
         }
         result = "";
         resultShown = false;
@@ -1666,6 +1921,123 @@ public final class CnCwMachine {
         lastExactResult = null;
         originalResult = "";
         status = applicationStatus();
+    }
+
+    private static boolean isPostfixAnsContinuation(Token token) {
+        if (token == null) return false;
+        return switch (token.evaluation) {
+            case "^2", "^3", "^(-1)", "!", "%" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Auto-wraps a fraction numerator/denominator or power exponent slot in
+     * invisible structural parentheses when the user enters a multi-term
+     * operator (or leading minus in an empty slot) inside that slot, so the
+     * slot stays unified instead of ejecting terms to the root row.
+     */
+    private void wrapTemplateSlotIfNeeded(CnCwCursorPath activePath, Token token,
+                                          boolean fractionTemplate, boolean powerTemplate) {
+        if (fractionTemplate || powerTemplate) return;
+        if (isRelationToken(token) || ":".equals(token.evaluation)
+                || "->".equals(token.evaluation)) {
+            return;
+        }
+        int slotStart = -1;
+        int slotEnd = -1;
+        CnCwCursorPath.Slot slot = activePath.slot();
+        if (slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR
+                || slot == CnCwCursorPath.Slot.FRACTION_DENOMINATOR) {
+            FractionCursor fc = fractionCursorFromPath(activePath);
+            if (fc == null) return;
+            slotStart = slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR
+                    ? fc.numeratorStart : fc.denominatorStart;
+            slotEnd = slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR
+                    ? fc.numeratorEnd : fc.denominatorEnd;
+        } else if (slot == CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT) {
+            PowerCursor pc = powerCursorFromPath(activePath);
+            if (pc == null) return;
+            slotStart = pc.exponentStart;
+            slotEnd = pc.exponentEnd;
+        } else {
+            return;
+        }
+        if (cursor < slotStart || cursor > slotEnd) return;
+        if (isWrappedInOuterParens(slotStart, slotEnd)) return;
+        if (slotParenDepth(slotStart, cursor) != 0) return;
+
+        boolean emptySlot = slotEnd == slotStart;
+        boolean needsWrap = emptySlot
+                ? "-".equals(token.evaluation)
+                : token.binary;
+        if (!needsWrap) return;
+
+        tokens.add(slotStart, token("("));
+        tokens.add(slotEnd + 1, token(")"));
+        cursor++;
+    }
+
+    private int slotParenDepth(int slotStart, int boundary) {
+        int depth = 0;
+        int limit = Math.min(boundary, tokens.size());
+        for (int index = Math.max(0, slotStart); index < limit; index++) {
+            Token current = tokens.get(index);
+            if ("*10^(".equals(current.evaluation)) continue;
+            if (opensParenthesis(current)) depth++;
+            else if (")".equals(current.evaluation) && depth > 0) depth--;
+        }
+        return depth;
+    }
+
+    private boolean isWrappedInOuterParens(int start, int end) {
+        if (start < 0 || end > tokens.size() || end - start < 2) return false;
+        if (!"(".equals(tokens.get(start).evaluation)
+                || !")".equals(tokens.get(end - 1).evaluation)) {
+            return false;
+        }
+        int depth = 0;
+        for (int index = start; index < end; index++) {
+            Token current = tokens.get(index);
+            if ("*10^(".equals(current.evaluation)) continue;
+            if (opensParenthesis(current)) depth++;
+            else if (")".equals(current.evaluation)) {
+                depth--;
+                if (depth == 0 && index < end - 1) return false;
+            }
+        }
+        return depth == 0;
+    }
+
+    /**
+     * Auto-closes an unclosed radical when the user has explicitly stepped out
+     * of it with RIGHT (landing at its outer root boundary) and starts typing.
+     */
+    private void sealExitedRadicalsAtRootCursor() {
+        if (resultShown || selectionActive()
+                || semanticCursorOverride == null
+                || !semanticCursorOverride.isRootBoundary()
+                || semanticCursorOverride.legacyTokenBoundary() != cursor) {
+            return;
+        }
+        while (true) {
+            RadicalBounds unclosed = null;
+            int bestSpan = Integer.MAX_VALUE;
+            for (int template = 0; template < tokens.size(); template++) {
+                RadicalBounds bounds = radicalBounds(template);
+                if (bounds == null || bounds.closeIndex >= 0 || bounds.endExclusive != cursor) {
+                    continue;
+                }
+                int span = bounds.endExclusive - bounds.templateIndex;
+                if (span < bestSpan) {
+                    bestSpan = span;
+                    unclosed = bounds;
+                }
+            }
+            if (unclosed == null) break;
+            tokens.add(cursor, token(")"));
+            cursor++;
+        }
     }
 
     private static boolean isRelationToken(Token token) {
@@ -1954,7 +2326,7 @@ public final class CnCwMachine {
         String source = autoCloseParentheses(evaluationSource());
         String plainSource = source.replace("\u2063", "");
         boolean complexEvaluation = application == ApplicationMode.COMPLEX
-                || containsImaginaryUnit(plainSource)
+                || containsImaginaryUnit(source)
                 || (hasComplexAns && plainSource.contains("Ans"));
         errorShown = false;
         lastError = null;
@@ -1991,7 +2363,7 @@ public final class CnCwMachine {
                 for (Map.Entry<String, Double> entry : variables.entrySet()) {
                     complexVariables.put(entry.getKey(), new ComplexValue(entry.getValue(), 0.0));
                 }
-                boolean valid = ComplexExpressionEngine.verify(plainSource, complexVariables,
+                boolean valid = ComplexExpressionEngine.verify(source, complexVariables,
                         hasComplexAns ? complexAns
                                 : hasAns ? new ComplexValue(ans, 0.0) : ComplexValue.ZERO,
                         settings.angleUnit());
@@ -2060,7 +2432,7 @@ public final class CnCwMachine {
                 formatted = BaseNEngine.format(value, base);
                 scalar = value;
             } else if (complexEvaluation) {
-                ComplexValue value = evaluateComplexSource(plainSource);
+                ComplexValue value = evaluateComplexSource(source);
                 formatted = formatComplex(value);
                 scalar = value.real();
                 complexAns = value;
@@ -2129,7 +2501,7 @@ public final class CnCwMachine {
                                 && isComplexDomainFallback(domainError)) {
                             ComplexValue value;
                             try {
-                                value = evaluateComplexSource(plainSource);
+                                value = evaluateComplexSource(source);
                             } catch (RuntimeException complexFailure) {
                                 throw domainError;
                             }
@@ -2268,15 +2640,16 @@ public final class CnCwMachine {
             throw new CalculationException(CalculationError.ARGUMENT,
                     "Simp argument count", 0);
         }
-        int slash = topLevelSlash(arguments.get(0));
-        if (slash <= 0 || slash + 1 >= arguments.get(0).length()) {
+        String fractionArg = peelOuterParens(arguments.get(0));
+        int slash = topLevelSlash(fractionArg);
+        if (slash <= 0 || slash + 1 >= fractionArg.length()) {
             throw new CalculationException(CalculationError.CANNOT_SIMPLIFY,
                     "A fraction is required", 0);
         }
         long numerator = exactLong(ScalarExpressionEngine.evaluate(
-                arguments.get(0).substring(0, slash), evaluationContext()));
+                fractionArg.substring(0, slash), evaluationContext()));
         long denominator = exactLong(ScalarExpressionEngine.evaluate(
-                arguments.get(0).substring(slash + 1), evaluationContext()));
+                fractionArg.substring(slash + 1), evaluationContext()));
         if (denominator == 0L) {
             throw new CalculationException(CalculationError.MATH,
                     "Zero denominator", slash + 1);
@@ -2303,6 +2676,29 @@ public final class CnCwMachine {
         return new SimplificationResult(numerator, denominator,
                 displayNumerator, displayDenominator, canContinue,
                 (double) numerator / denominator);
+    }
+
+    private static String peelOuterParens(String source) {
+        String trimmed = source == null ? "" : source.trim();
+        while (trimmed.length() >= 2 && trimmed.charAt(0) == '('
+                && trimmed.charAt(trimmed.length() - 1) == ')') {
+            int depth = 0;
+            boolean wrapped = true;
+            for (int index = 0; index < trimmed.length(); index++) {
+                char c = trimmed.charAt(index);
+                if (c == '(') depth++;
+                else if (c == ')') {
+                    depth--;
+                    if (depth == 0 && index < trimmed.length() - 1) {
+                        wrapped = false;
+                        break;
+                    }
+                }
+            }
+            if (!wrapped || depth != 0) break;
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        return trimmed;
     }
 
     private static int topLevelSlash(String source) {
@@ -2373,17 +2769,12 @@ public final class CnCwMachine {
     }
 
     private int tokenCursorForSourcePosition(int sourcePosition) {
+        BuiltSource built = buildEvaluationSource();
+        int[] map = built.tokenAtChar();
+        if (map.length == 0) return tokens.size();
         int position = Math.max(0, sourcePosition);
-        int offset = 0;
-        for (int index = 0; index < tokens.size(); index++) {
-            if (index > 0 && needsLexicalBoundary(tokens.get(index - 1), tokens.get(index))) {
-                offset++;
-            }
-            int next = offset + tokens.get(index).evaluation.length();
-            if (position < next) return index;
-            offset = next;
-        }
-        return tokens.size();
+        if (position >= map.length) return tokens.size();
+        return Math.max(0, Math.min(tokens.size(), map[position]));
     }
 
     /**
@@ -2468,7 +2859,7 @@ public final class CnCwMachine {
 
     private String displayExpressionWithoutCursor() {
         StringBuilder text = new StringBuilder(tokens.size() * 2);
-        for (Token token : tokens) text.append(token.display);
+        for (Token token : tokens) text.append(readableTokenText(token));
         return text.toString();
     }
 
@@ -3012,11 +3403,7 @@ public final class CnCwMachine {
 
     private String engineeringAtExponent(double value, int exponent) {
         double mantissa = value / Math.pow(10.0, exponent);
-        String text = trimDouble(mantissa);
-        if (settings.digitSeparator()) text = separateDigits(text);
-        if (settings.decimalMark() == CnCwSettings.DecimalMark.COMMA) {
-            text = text.replace('.', ',');
-        }
+        String text = applyNumberSeparators(trimDouble(mantissa));
         return text + "×10^" + exponent;
     }
 
@@ -3119,7 +3506,7 @@ public final class CnCwMachine {
             case PERCENT -> token("%", "%");
             case NPR -> token("nPr", "nPr", true);
             case NCR -> token("nCr", "nCr", true);
-            case NEGATE -> token("(−)", "-");
+            case NEGATE -> token("−", "-");
             case PI -> token("π", "pi"); case E -> token("e");
             case ANS -> token("Ans"); case RAN -> token("Ran#", "ran()");
             case EQUALS -> token("=", "=", true);
@@ -3399,7 +3786,7 @@ public final class CnCwMachine {
         for (int i = history.size() - 1; i >= 0; i--) {
             HistoryEntry entry = history.get(i);
             StringBuilder expr = new StringBuilder();
-            for (Token token : entry.tokens) expr.append(token.display);
+            for (Token token : entry.tokens) expr.append(readableTokenText(token));
             String label = expr.length() == 0 ? "(空)" : expr.toString();
             String singleLineResult = entry.result == null ? ""
                     : entry.result.replace('\n', ' ');
@@ -3716,11 +4103,11 @@ public final class CnCwMachine {
         String closedPlain = source.replace("\u2063", "");
         try (CalculationBudget.Scope ignored = CalculationBudget.open(256, 20_000_000L)) {
             boolean complex = application == ApplicationMode.COMPLEX
-                    || containsImaginaryUnit(closedPlain)
+                    || containsImaginaryUnit(source)
                     || (hasComplexAns && closedPlain.contains("Ans"));
             String preview;
             if (complex) {
-                ComplexValue value = evaluateComplexSource(closedPlain);
+                ComplexValue value = evaluateComplexSource(source);
                 if (!Double.isFinite(value.real()) || !Double.isFinite(value.imaginary())) return "";
                 preview = formatComplex(value);
             } else {
@@ -3732,7 +4119,7 @@ public final class CnCwMachine {
                 } catch (CalculationException domainError) {
                     if (application == ApplicationMode.CALCULATE
                             && isComplexDomainFallback(domainError)) {
-                        ComplexValue value = evaluateComplexSource(closedPlain);
+                        ComplexValue value = evaluateComplexSource(source);
                         if (!Double.isFinite(value.real()) || !Double.isFinite(value.imaginary())) {
                             return "";
                         }
@@ -3853,15 +4240,26 @@ public final class CnCwMachine {
     private int fractionNumeratorStart(int templateIndex) {
         if (templateIndex <= 0) return Math.max(0, templateIndex);
         Token previous = tokens.get(templateIndex - 1);
-        if (previous.binary) return templateIndex;
+        if (previous.binary || ",".equals(previous.evaluation) || opensParenthesis(previous)) {
+            return templateIndex;
+        }
         return semanticAtomStart(templateIndex);
     }
 
-    /** Empty denominators stop before the following top-level binary operator. */
+    /** Empty denominators stop before the following top-level binary operator or delimiter. */
     private int fractionDenominatorEnd(int start, int limit) {
         int safe = Math.max(0, Math.min(limit, start));
         if (safe >= limit) return safe;
-        if (tokens.get(safe).binary) return safe;
+        Token first = tokens.get(safe);
+        if (",".equals(first.evaluation) || ")".equals(first.evaluation)) {
+            return safe;
+        }
+        if (first.binary) {
+            boolean unaryMinus = "-".equals(first.evaluation)
+                    && safe + 1 < limit
+                    && !tokens.get(safe + 1).binary;
+            if (!unaryMinus) return safe;
+        }
         return naturalExponentEnd(safe, limit, false);
     }
 
@@ -3971,10 +4369,13 @@ public final class CnCwMachine {
                     ? fractionStartingAtBoundary(cursor) : fractionEndingAtBoundary(cursor);
             if (target == null) return false;
             if (direction > 0) {
-                setFractionCursor(target, CnCwCursorPath.Slot.FRACTION_NUMERATOR, 0);
+                boolean wrapNum = isWrappedInOuterParens(target.numeratorStart, target.numeratorEnd);
+                setFractionCursor(target, CnCwCursorPath.Slot.FRACTION_NUMERATOR, wrapNum ? 1 : 0);
             } else {
+                int denLen = target.denominatorEnd - target.denominatorStart;
+                boolean wrapDen = isWrappedInOuterParens(target.denominatorStart, target.denominatorEnd);
                 setFractionCursor(target, CnCwCursorPath.Slot.FRACTION_DENOMINATOR,
-                        target.denominatorEnd - target.denominatorStart);
+                        wrapDen ? denLen - 1 : denLen);
             }
             finishSemanticCursorMove();
             return true;
@@ -3985,30 +4386,37 @@ public final class CnCwMachine {
         FractionBounds bounds = fractionBounds(fraction.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapNum = isWrappedInOuterParens(bounds.numeratorStart, bounds.numeratorEnd);
+        int numLen = bounds.numeratorEnd - bounds.numeratorStart;
+        int numMin = wrapNum ? 1 : 0;
+        int numMax = wrapNum ? numLen - 1 : numLen;
+
+        boolean wrapDen = isWrappedInOuterParens(bounds.denominatorStart, bounds.denominatorEnd);
+        int denLen = bounds.denominatorEnd - bounds.denominatorStart;
+        int denMin = wrapDen ? 1 : 0;
+        int denMax = wrapDen ? denLen - 1 : denLen;
+
         if (fraction.slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR) {
-            int length = bounds.numeratorEnd - bounds.numeratorStart;
             if (direction < 0) {
-                if (fraction.offset == 0) setRootCursor(bounds.numeratorStart);
-                else setFractionCursor(bounds, fraction.slot, fraction.offset - 1);
+                if (fraction.offset <= numMin) setRootCursor(bounds.numeratorStart);
+                else setFractionCursor(bounds, fraction.slot, Math.min(fraction.offset, numMax) - 1);
             } else {
-                if (fraction.offset < length) {
-                    setFractionCursor(bounds, fraction.slot, fraction.offset + 1);
+                if (fraction.offset < numMax) {
+                    setFractionCursor(bounds, fraction.slot, Math.max(fraction.offset, numMin) + 1);
                 } else {
-                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_DENOMINATOR, 0);
+                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_DENOMINATOR, denMin);
                 }
             }
         } else {
-            int length = bounds.denominatorEnd - bounds.denominatorStart;
             if (direction < 0) {
-                if (fraction.offset > 0) {
-                    setFractionCursor(bounds, fraction.slot, fraction.offset - 1);
+                if (fraction.offset > denMin) {
+                    setFractionCursor(bounds, fraction.slot, Math.min(fraction.offset, denMax) - 1);
                 } else {
-                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR,
-                            bounds.numeratorEnd - bounds.numeratorStart);
+                    setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR, numMax);
                 }
             } else {
-                if (fraction.offset < length) {
-                    setFractionCursor(bounds, fraction.slot, fraction.offset + 1);
+                if (fraction.offset < denMax) {
+                    setFractionCursor(bounds, fraction.slot, Math.max(fraction.offset, denMin) + 1);
                 } else {
                     setRootCursor(bounds.denominatorEnd);
                 }
@@ -4027,13 +4435,24 @@ public final class CnCwMachine {
         FractionBounds bounds = fractionBounds(fraction.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapNum = isWrappedInOuterParens(bounds.numeratorStart, bounds.numeratorEnd);
+        int numMin = wrapNum ? 1 : 0;
+        int numMax = wrapNum ? (bounds.numeratorEnd - bounds.numeratorStart - 1)
+                : (bounds.numeratorEnd - bounds.numeratorStart);
+        boolean wrapDen = isWrappedInOuterParens(bounds.denominatorStart, bounds.denominatorEnd);
+        int denMin = wrapDen ? 1 : 0;
+        int denMax = wrapDen ? (bounds.denominatorEnd - bounds.denominatorStart - 1)
+                : (bounds.denominatorEnd - bounds.denominatorStart);
+
         if (direction < 0 && fraction.slot == CnCwCursorPath.Slot.FRACTION_DENOMINATOR) {
+            int visualOffset = Math.max(0, fraction.offset - denMin);
             setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR,
-                    Math.min(fraction.offset, bounds.numeratorEnd - bounds.numeratorStart));
+                    Math.min(numMax, numMin + visualOffset));
         } else if (direction > 0
                 && fraction.slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR) {
+            int visualOffset = Math.max(0, fraction.offset - numMin);
             setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_DENOMINATOR,
-                    Math.min(fraction.offset, bounds.denominatorEnd - bounds.denominatorStart));
+                    Math.min(denMax, denMin + visualOffset));
         }
         finishSemanticCursorMove();
         return true;
@@ -4063,8 +4482,15 @@ public final class CnCwMachine {
         FractionBounds bounds = fractionBounds(fraction.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapNum = isWrappedInOuterParens(bounds.numeratorStart, bounds.numeratorEnd);
+        int numMin = wrapNum ? 1 : 0;
+        int numMax = wrapNum ? (bounds.numeratorEnd - bounds.numeratorStart - 1)
+                : (bounds.numeratorEnd - bounds.numeratorStart);
+        boolean wrapDen = isWrappedInOuterParens(bounds.denominatorStart, bounds.denominatorEnd);
+        int denMin = wrapDen ? 1 : 0;
+
         if (fraction.slot == CnCwCursorPath.Slot.FRACTION_NUMERATOR) {
-            if (fraction.offset == 0) {
+            if (fraction.offset <= numMin) {
                 setRootCursor(bounds.numeratorStart);
                 finishSemanticCursorMove();
                 return true;
@@ -4075,17 +4501,24 @@ public final class CnCwMachine {
             tokens.remove(deleteIndex);
             cursor--;
             int newTemplate = Math.max(0, fraction.templateIndex - 1);
+            int newOffset = Math.max(0, fraction.offset - 1);
+            if (wrapNum && newTemplate - bounds.numeratorStart == 2
+                    && isWrappedInOuterParens(bounds.numeratorStart, newTemplate)) {
+                tokens.subList(bounds.numeratorStart, newTemplate).clear();
+                cursor = bounds.numeratorStart;
+                newTemplate = bounds.numeratorStart;
+                newOffset = 0;
+            }
             semanticCursorOverride = CnCwCursorPath.nested(
                     com.codex.fx991.core.Compat.list(newTemplate),
                     CnCwCursorPath.Slot.FRACTION_NUMERATOR,
-                    Math.max(0, fraction.offset - 1), cursor);
+                    newOffset, cursor);
             finishSemanticEditMutation();
             return true;
         }
 
-        if (fraction.offset == 0) {
-            setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR,
-                    bounds.numeratorEnd - bounds.numeratorStart);
+        if (fraction.offset <= denMin) {
+            setFractionCursor(bounds, CnCwCursorPath.Slot.FRACTION_NUMERATOR, numMax);
             finishSemanticCursorMove();
             return true;
         }
@@ -4094,10 +4527,18 @@ public final class CnCwMachine {
         rememberUndo();
         tokens.remove(deleteIndex);
         cursor--;
+        int newOffset = Math.max(0, fraction.offset - 1);
+        int newDenEnd = bounds.denominatorEnd - 1;
+        if (wrapDen && newDenEnd - bounds.denominatorStart == 2
+                && isWrappedInOuterParens(bounds.denominatorStart, newDenEnd)) {
+            tokens.subList(bounds.denominatorStart, newDenEnd).clear();
+            cursor = bounds.denominatorStart;
+            newOffset = 0;
+        }
         semanticCursorOverride = CnCwCursorPath.nested(
                 com.codex.fx991.core.Compat.list(fraction.templateIndex),
                 CnCwCursorPath.Slot.FRACTION_DENOMINATOR,
-                Math.max(0, fraction.offset - 1), cursor);
+                newOffset, cursor);
         finishSemanticEditMutation();
         return true;
     }
@@ -4134,9 +4575,15 @@ public final class CnCwMachine {
     private int powerBaseStart(int templateIndex) {
         if (templateIndex <= 0) return Math.max(0, templateIndex);
         Token previous = tokens.get(templateIndex - 1);
-        if (previous.binary) return templateIndex;
+        if (previous.binary || ",".equals(previous.evaluation) || opensParenthesis(previous)) {
+            return templateIndex;
+        }
         FractionBounds fraction = fractionEndingAtBoundary(templateIndex);
         if (fraction != null) return fraction.numeratorStart;
+
+        // Keep a complete EXP literal (e.g. 2×10³) as the base of ^.
+        int expBase = expStartingForBoundary(templateIndex);
+        if (expBase >= 0) return expBase;
 
         // Chained powers use the complete previous power as the next base.
         PowerBounds previousPower = null;
@@ -4157,11 +4604,20 @@ public final class CnCwMachine {
         return semanticAtomStart(templateIndex);
     }
 
-    /** Empty exponents stop before the following top-level binary operator. */
+    /** Empty exponents stop before the following top-level binary operator or delimiter. */
     private int powerExponentEnd(int start, int limit) {
         int safe = Math.max(0, Math.min(limit, start));
         if (safe >= limit) return safe;
-        if (tokens.get(safe).binary) return safe;
+        Token first = tokens.get(safe);
+        if (",".equals(first.evaluation) || ")".equals(first.evaluation)) {
+            return safe;
+        }
+        if (first.binary) {
+            boolean unaryMinus = "-".equals(first.evaluation)
+                    && safe + 1 < limit
+                    && !tokens.get(safe + 1).binary;
+            if (!unaryMinus) return safe;
+        }
         return naturalExponentEnd(safe, limit, false);
     }
 
@@ -4254,8 +4710,10 @@ public final class CnCwMachine {
             if (direction > 0) {
                 setPowerCursor(target, CnCwCursorPath.Slot.SUPERSCRIPT_BASE, 0);
             } else {
+                int expLen = target.exponentEnd - target.exponentStart;
+                boolean wrapExp = isWrappedInOuterParens(target.exponentStart, target.exponentEnd);
                 setPowerCursor(target, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT,
-                        target.exponentEnd - target.exponentStart);
+                        wrapExp ? expLen - 1 : expLen);
             }
             finishSemanticCursorMove();
             return true;
@@ -4266,6 +4724,11 @@ public final class CnCwMachine {
         PowerBounds bounds = powerBounds(power.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapExp = isWrappedInOuterParens(bounds.exponentStart, bounds.exponentEnd);
+        int expLen = bounds.exponentEnd - bounds.exponentStart;
+        int expMin = wrapExp ? 1 : 0;
+        int expMax = wrapExp ? expLen - 1 : expLen;
+
         if (power.slot == CnCwCursorPath.Slot.SUPERSCRIPT_BASE) {
             int length = bounds.baseEnd - bounds.baseStart;
             if (direction < 0) {
@@ -4275,21 +4738,20 @@ public final class CnCwMachine {
                 if (power.offset < length) {
                     setPowerCursor(bounds, power.slot, power.offset + 1);
                 } else {
-                    setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT, 0);
+                    setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT, expMin);
                 }
             }
         } else {
-            int length = bounds.exponentEnd - bounds.exponentStart;
             if (direction < 0) {
-                if (power.offset > 0) {
-                    setPowerCursor(bounds, power.slot, power.offset - 1);
+                if (power.offset > expMin) {
+                    setPowerCursor(bounds, power.slot, Math.min(power.offset, expMax) - 1);
                 } else {
                     setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_BASE,
                             bounds.baseEnd - bounds.baseStart);
                 }
             } else {
-                if (power.offset < length) {
-                    setPowerCursor(bounds, power.slot, power.offset + 1);
+                if (power.offset < expMax) {
+                    setPowerCursor(bounds, power.slot, Math.max(power.offset, expMin) + 1);
                 } else {
                     setRootCursor(bounds.exponentEnd);
                 }
@@ -4314,8 +4776,11 @@ public final class CnCwMachine {
         PowerBounds bounds = powerBounds(power.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapExp = isWrappedInOuterParens(bounds.exponentStart, bounds.exponentEnd);
+        int expMin = wrapExp ? 1 : 0;
+
         if (direction < 0 && power.slot == CnCwCursorPath.Slot.SUPERSCRIPT_BASE) {
-            setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT, 0);
+            setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT, expMin);
         } else if (direction > 0
                 && power.slot == CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT) {
             setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_BASE,
@@ -4349,6 +4814,9 @@ public final class CnCwMachine {
         PowerBounds bounds = powerBounds(power.templateIndex);
         if (bounds == null) return false;
 
+        boolean wrapExp = isWrappedInOuterParens(bounds.exponentStart, bounds.exponentEnd);
+        int expMin = wrapExp ? 1 : 0;
+
         if (power.slot == CnCwCursorPath.Slot.SUPERSCRIPT_BASE) {
             if (power.offset == 0) {
                 setRootCursor(bounds.baseStart);
@@ -4369,7 +4837,7 @@ public final class CnCwMachine {
             return true;
         }
 
-        if (power.offset == 0) {
+        if (power.offset <= expMin) {
             setPowerCursor(bounds, CnCwCursorPath.Slot.SUPERSCRIPT_BASE,
                     bounds.baseEnd - bounds.baseStart);
             finishSemanticCursorMove();
@@ -4380,10 +4848,18 @@ public final class CnCwMachine {
         rememberUndo();
         tokens.remove(deleteIndex);
         cursor--;
+        int newOffset = Math.max(0, power.offset - 1);
+        int newExpEnd = bounds.exponentEnd - 1;
+        if (wrapExp && newExpEnd - bounds.exponentStart == 2
+                && isWrappedInOuterParens(bounds.exponentStart, newExpEnd)) {
+            tokens.subList(bounds.exponentStart, newExpEnd).clear();
+            cursor = bounds.exponentStart;
+            newOffset = 0;
+        }
         semanticCursorOverride = CnCwCursorPath.nested(
                 com.codex.fx991.core.Compat.list(power.templateIndex),
                 CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT,
-                Math.max(0, power.offset - 1), cursor);
+                newOffset, cursor);
         finishSemanticEditMutation();
         return true;
     }
@@ -5242,7 +5718,15 @@ public final class CnCwMachine {
                             ? -1 : renderCursor;
                     CnCwExpressionNode prefix = naturalRow(start, baseStart, prefixCursor);
                     CnCwExpressionNode base = naturalRow(baseStart, index, baseCursor);
-                    CnCwExpressionNode exponent = naturalRow(index + 1, exponentEnd, exponentCursor);
+                    boolean wrapExp = isWrappedInOuterParens(index + 1, exponentEnd);
+                    int expRenderCursor = exponentCursor;
+                    if (wrapExp && expRenderCursor >= 0) {
+                        expRenderCursor = Math.max(index + 2,
+                                Math.min(exponentEnd - 1, expRenderCursor));
+                    }
+                    CnCwExpressionNode exponent = wrapExp
+                            ? naturalRow(index + 2, exponentEnd - 1, expRenderCursor)
+                            : naturalRow(index + 1, exponentEnd, exponentCursor);
                     children.clear();
                     children.addAll(prefix.children());
                     children.add(CnCwExpressionNode.compound(CnCwExpressionNode.Kind.SUPERSCRIPT,
@@ -5271,9 +5755,24 @@ public final class CnCwMachine {
                             && semantic.slot() != CnCwCursorPath.Slot.FRACTION_DENOMINATOR
                             ? -1 : renderCursor;
                     CnCwExpressionNode prefix = naturalRow(start, numeratorStart, prefixCursor);
-                    CnCwExpressionNode numerator = naturalRow(numeratorStart, index, numeratorCursor);
-                    CnCwExpressionNode denominator = naturalRow(index + 1, denominatorEnd,
-                            denominatorCursor);
+                    boolean wrapNum = isWrappedInOuterParens(numeratorStart, index);
+                    int numRenderCursor = numeratorCursor;
+                    if (wrapNum && numRenderCursor >= 0) {
+                        numRenderCursor = Math.max(numeratorStart + 1,
+                                Math.min(index - 1, numRenderCursor));
+                    }
+                    CnCwExpressionNode numerator = wrapNum
+                            ? naturalRow(numeratorStart + 1, index - 1, numRenderCursor)
+                            : naturalRow(numeratorStart, index, numeratorCursor);
+                    boolean wrapDen = isWrappedInOuterParens(index + 1, denominatorEnd);
+                    int denRenderCursor = denominatorCursor;
+                    if (wrapDen && denRenderCursor >= 0) {
+                        denRenderCursor = Math.max(index + 2,
+                                Math.min(denominatorEnd - 1, denRenderCursor));
+                    }
+                    CnCwExpressionNode denominator = wrapDen
+                            ? naturalRow(index + 2, denominatorEnd - 1, denRenderCursor)
+                            : naturalRow(index + 1, denominatorEnd, denominatorCursor);
                     children.clear();
                     children.addAll(prefix.children());
                     children.add(CnCwExpressionNode.compound(CnCwExpressionNode.Kind.FRACTION,
@@ -5361,8 +5860,9 @@ public final class CnCwMachine {
                 if (exponent.containsCursor() && renderCursor == exponentEnd) {
                     cursorHandledAt = exponentEnd;
                 }
-                index = exponentEnd;
-                if (index < end && ")".equals(tokens.get(index).evaluation)) index++;
+                int closeCandidate = exponentEnd;
+                index = expConsumesCloseParen(index, closeCandidate, end)
+                        ? closeCandidate + 1 : closeCandidate;
                 continue;
             }
             children.add(CnCwExpressionNode.text(token.display, isTokenSelected(index)));
@@ -5384,8 +5884,9 @@ public final class CnCwMachine {
 
     /**
      * Finds the visually attached exponent.  Normal powers end at the next
-     * top-level binary operator.  The EXP template owns an implicit opening
-     * parenthesis, so its matching close key is kept out of the exponent tree.
+     * top-level binary operator (while allowing nested fraction templates such
+     * as 2^(1/2)).  The EXP template stops at binary or postfix operators and
+     * owns an implicit closing parenthesis only when no enclosing group claims it.
      */
     private int naturalExponentEnd(int start, int limit, boolean engineeringTemplate) {
         int depth = 0;
@@ -5394,17 +5895,74 @@ public final class CnCwMachine {
             Token token = tokens.get(index);
             String evaluation = token.evaluation;
             if (")".equals(evaluation)) {
-                if (depth == 0 && engineeringTemplate) return index;
                 if (depth == 0) return index;
                 depth--;
                 hasContent = true;
                 continue;
             }
-            if (hasContent && depth == 0 && token.binary) return index;
-            if (evaluation.endsWith("(")) depth++;
+            if (depth == 0 && ",".equals(evaluation)) {
+                return index;
+            }
+            if (hasContent && depth == 0) {
+                if (token.binary && (engineeringTemplate || !isFractionTemplate(token))) {
+                    return index;
+                }
+                if (engineeringTemplate && isPostfixAnsContinuation(token)) {
+                    return index;
+                }
+            }
+            if (opensParenthesis(token) && !"*10^(".equals(evaluation)) depth++;
             if (!token.binary || hasContent) hasContent = true;
         }
         return limit;
+    }
+
+    private boolean expConsumesCloseParen(int expTokenIndex, int closeIndex, int end) {
+        if (closeIndex >= end || !")".equals(tokens.get(closeIndex).evaluation)) {
+            return false;
+        }
+        int enclosingOpens = 0;
+        for (int i = 0; i < expTokenIndex; i++) {
+            Token current = tokens.get(i);
+            if ("*10^(".equals(current.evaluation)) continue;
+            if (opensParenthesis(current)) enclosingOpens++;
+            else if (")".equals(current.evaluation) && enclosingOpens > 0) enclosingOpens--;
+        }
+        if (enclosingOpens == 0) return true;
+        int remainingCloses = 0;
+        int innerOpens = 0;
+        for (int i = closeIndex; i < tokens.size(); i++) {
+            Token current = tokens.get(i);
+            if ("*10^(".equals(current.evaluation)) continue;
+            if (opensParenthesis(current)) innerOpens++;
+            else if (")".equals(current.evaluation)) {
+                if (innerOpens > 0) innerOpens--;
+                else remainingCloses++;
+            }
+        }
+        return remainingCloses > enclosingOpens;
+    }
+
+    private int expMantissaStart(int expIndex, int minStart) {
+        if (expIndex <= minStart) return minStart;
+        Token previous = tokens.get(expIndex - 1);
+        if (previous.binary || opensParenthesis(previous) || ",".equals(previous.evaluation)) {
+            return expIndex;
+        }
+        return Math.max(minStart, semanticAtomStart(expIndex));
+    }
+
+    private int expStartingForBoundary(int boundary) {
+        for (int i = 0; i < boundary; i++) {
+            if (!"*10^(".equals(tokens.get(i).evaluation)) continue;
+            int expEnd = naturalExponentEnd(i + 1, tokens.size(), true);
+            int consumedEnd = expConsumesCloseParen(i, expEnd, tokens.size())
+                    ? expEnd + 1 : expEnd;
+            if (consumedEnd == boundary) {
+                return expMantissaStart(i, 0);
+            }
+        }
+        return -1;
     }
 
     private String expression() {
@@ -5413,22 +5971,111 @@ public final class CnCwMachine {
         return text.toString();
     }
 
+    private record BuiltSource(String text, int[] tokenAtChar) { }
+
     /**
-     * Preserves semantic token boundaries for the scalar lexer.  The
-     * invisible separator is ignored as whitespace, but prevents A+B key
-     * tokens from collapsing into identifier AB and 1+E from becoming a
-     * malformed scientific literal. Consecutive numeric-entry keys remain a
-     * single number.
+     * Emits WYSIWYG evaluation source matching the visual natural template tree
+     * (stacked fractions, superscript powers, and ×10ˣ scientific notation)
+     * while preserving \u2063 lexical boundaries and mapping every emitted
+     * character back to its originating semantic token index.
      */
+    private BuiltSource buildEvaluationSource() {
+        StringBuilder text = new StringBuilder(tokens.size() * 4);
+        List<Integer> positions = new ArrayList<>(tokens.size() * 4);
+        appendEvaluationRange(0, tokens.size(), text, positions);
+        int[] map = new int[positions.size()];
+        for (int i = 0; i < positions.size(); i++) map[i] = positions.get(i);
+        return new BuiltSource(text.toString(), map);
+    }
+
     private String evaluationSource() {
-        StringBuilder text = new StringBuilder(tokens.size() * 3);
-        for (int index = 0; index < tokens.size(); index++) {
-            if (index > 0 && needsLexicalBoundary(tokens.get(index - 1), tokens.get(index))) {
-                text.append('\u2063');
+        return buildEvaluationSource().text();
+    }
+
+    private static void appendMapped(StringBuilder out, List<Integer> map,
+                                     String segment, int tokenIndex) {
+        out.append(segment);
+        for (int i = 0; i < segment.length(); i++) map.add(tokenIndex);
+    }
+
+    private void appendEvaluationRange(int start, int end, StringBuilder out, List<Integer> map) {
+        int outMark = out.length();
+        int index = start;
+        Token lastEmitted = null;
+        while (index < end) {
+            Token token = tokens.get(index);
+            if (isPowerTemplate(token)) {
+                PowerBounds bounds = powerBounds(index);
+                if (bounds != null) {
+                    int baseStart = Math.max(start, bounds.baseStart);
+                    int exponentEnd = Math.min(end, bounds.exponentEnd);
+                    out.setLength(outMark);
+                    if (map.size() > outMark) map.subList(outMark, map.size()).clear();
+                    appendEvaluationRange(start, baseStart, out, map);
+                    if (baseStart > start && out.length() > outMark) {
+                        appendMapped(out, map, "\u2063", baseStart);
+                    }
+                    appendEvaluationRange(baseStart, index, out, map);
+                    appendMapped(out, map, "^(", index);
+                    appendEvaluationRange(index + 1, exponentEnd, out, map);
+                    appendMapped(out, map, ")", Math.min(exponentEnd, tokens.size()));
+                    lastEmitted = token(")");
+                    index = exponentEnd;
+                    continue;
+                }
             }
-            text.append(tokens.get(index).evaluation);
+            if (isFractionTemplate(token)) {
+                FractionBounds bounds = fractionBounds(index);
+                if (bounds != null) {
+                    int numeratorStart = Math.max(start, bounds.numeratorStart);
+                    int denominatorEnd = Math.min(end, bounds.denominatorEnd);
+                    out.setLength(outMark);
+                    if (map.size() > outMark) map.subList(outMark, map.size()).clear();
+                    appendEvaluationRange(start, numeratorStart, out, map);
+                    if (numeratorStart > start && out.length() > outMark) {
+                        appendMapped(out, map, "\u2063", numeratorStart);
+                    }
+                    appendMapped(out, map, "((", numeratorStart);
+                    appendEvaluationRange(numeratorStart, index, out, map);
+                    appendMapped(out, map, ")/(", index);
+                    appendEvaluationRange(index + 1, denominatorEnd, out, map);
+                    appendMapped(out, map, "))", Math.min(denominatorEnd, tokens.size()));
+                    lastEmitted = token(")");
+                    index = denominatorEnd;
+                    continue;
+                }
+            }
+            if ("*10^(".equals(token.evaluation)) {
+                int mantissaStart = expMantissaStart(index, start);
+                int exponentEnd = naturalExponentEnd(index + 1, end, true);
+                int nextIndex = expConsumesCloseParen(index, exponentEnd, end)
+                        ? exponentEnd + 1 : exponentEnd;
+                out.setLength(outMark);
+                if (map.size() > outMark) map.subList(outMark, map.size()).clear();
+                appendEvaluationRange(start, mantissaStart, out, map);
+                if (mantissaStart > start && out.length() > outMark) {
+                    appendMapped(out, map, "\u2063", mantissaStart);
+                }
+                appendMapped(out, map, "(", mantissaStart);
+                if (mantissaStart < index) {
+                    appendEvaluationRange(mantissaStart, index, out, map);
+                    appendMapped(out, map, "*10^(", index);
+                } else {
+                    appendMapped(out, map, "10^(", index);
+                }
+                appendEvaluationRange(index + 1, exponentEnd, out, map);
+                appendMapped(out, map, "))", Math.min(exponentEnd, tokens.size()));
+                lastEmitted = token(")");
+                index = nextIndex;
+                continue;
+            }
+            if (lastEmitted != null && needsLexicalBoundary(lastEmitted, token)) {
+                appendMapped(out, map, "\u2063", index);
+            }
+            appendMapped(out, map, token.evaluation, index);
+            lastEmitted = token;
+            index++;
         }
-        return text.toString();
     }
 
     private static boolean needsLexicalBoundary(Token left, Token right) {
@@ -5473,7 +6120,8 @@ public final class CnCwMachine {
             }
             return exactValue.display();
         }
-        if (exactCandidate && source.matches("[0-9+\\-*/(). ]+") && source.contains("/")) {
+        String cleanSource = source == null ? "" : source.replace("\u2063", "");
+        if (exactCandidate && cleanSource.matches("[0-9+\\-*/(). ]+") && cleanSource.contains("/")) {
             Rational rational = Rational.approximate(value, 1_000_000L, 1e-12);
             return settings.fractionMode() == CnCwSettings.FractionMode.MIXED
                     ? rational.mixedString() : rational.improperString();
@@ -5507,9 +6155,18 @@ public final class CnCwMachine {
             }
             default -> text = trimDouble(value);
         }
-        if (settings.digitSeparator() && !text.contains("E")) text = separateDigits(text);
-        if (settings.decimalMark() == CnCwSettings.DecimalMark.COMMA) text = text.replace('.', ',');
-        return text;
+        return applyNumberSeparators(text);
+    }
+
+    private String applyNumberSeparators(String text) {
+        boolean commaDecimal = settings.decimalMark() == CnCwSettings.DecimalMark.COMMA;
+        int dot = text.indexOf('.');
+        String whole = dot >= 0 ? text.substring(0, dot) : text;
+        String fraction = dot >= 0 ? (commaDecimal ? "," : ".") + text.substring(dot + 1) : "";
+        if (settings.digitSeparator() && !text.contains("E")) {
+            whole = separateWholeDigits(whole, commaDecimal ? '.' : ',');
+        }
+        return whole + fraction;
     }
 
     private String formatComplex(ComplexValue value) {
@@ -5797,18 +6454,15 @@ public final class CnCwMachine {
                 .stripTrailingZeros().toPlainString();
     }
 
-    private static String separateDigits(String input) {
-        int dot = input.indexOf('.');
-        String whole = dot >= 0 ? input.substring(0, dot) : input;
-        String fraction = dot >= 0 ? input.substring(dot) : "";
+    private static String separateWholeDigits(String whole, char separator) {
         boolean negative = whole.startsWith("-");
         String digits = negative ? whole.substring(1) : whole;
-        StringBuilder out = new StringBuilder();
+        StringBuilder out = new StringBuilder(digits.length() + digits.length() / 3);
         for (int i = 0; i < digits.length(); i++) {
-            if (i > 0 && (digits.length() - i) % 3 == 0) out.append(',');
+            if (i > 0 && (digits.length() - i) % 3 == 0) out.append(separator);
             out.append(digits.charAt(i));
         }
-        return (negative ? "-" : "") + out + fraction;
+        return (negative ? "-" : "") + out;
     }
 
     private record Token(String display, String evaluation, boolean binary) { }

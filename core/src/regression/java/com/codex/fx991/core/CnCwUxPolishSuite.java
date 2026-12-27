@@ -25,6 +25,8 @@ public final class CnCwUxPolishSuite {
         test("state persistence codec round-trips and fails closed on corruption", this::statePersistenceCodec);
         test("direct touch menu/landing APIs and high-frequency shortcuts", this::directMenuAndShortcuts);
         test("natural expression AST emits RADICAL and NTH_ROOT nodes", this::naturalRadicalAst);
+        test("Casio CW fraction/radical templates, FORMAT guard, replay arrows, and clipboard paste", this::casioParityAndClipboardRoundTrip);
+        test("normal calculation bugs: EXP, stacked fraction/power slots, unary minus, exact trig/fractions, Euler e/complex, formatting", this::normalCalculationBugFixes);
         if (!failures.isEmpty()) throw new AssertionError(String.join("\n", failures));
         System.out.println("PASS " + checks + " UX polish checks");
     }
@@ -382,6 +384,217 @@ public final class CnCwUxPolishSuite {
         CnCwExpressionNode nthIndex = findKind(m.state().naturalExpression(), CnCwExpressionNode.Kind.NTH_ROOT);
         check(nthIndex != null && nthIndex.children().get(0).containsCursor(),
                 "cursor moves into nth-root degree slot");
+    }
+
+    private void casioParityAndClipboardRoundTrip() {
+        CnCwMachine m = calculate();
+
+        // 1. FORMAT on empty screen or error must not open blank popup trap.
+        key(m, CnCwKey.FORMAT);
+        check(m.state().screen() == CnCwScreen.CALCULATE, "FORMAT on empty screen stays in CALCULATE");
+        key(m, CnCwKey.DIGIT_1, CnCwKey.ADD, CnCwKey.EXE);
+        check(m.state().calculationState().isError(), "1+ -> Syntax ERROR");
+        key(m, CnCwKey.FORMAT);
+        check(m.state().screen() == CnCwScreen.CALCULATE, "FORMAT on error stays in CALCULATE");
+
+        // 2. Casio template-first a/b entry: empty numerator starts in FRACTION_NUMERATOR,
+        //    and pressing a/b after + never overwrites +.
+        key(m, CnCwKey.AC, CnCwKey.FRACTION);
+        check(m.state().semanticCursor().slot() == CnCwCursorPath.Slot.FRACTION_NUMERATOR,
+                "a/b on empty editor enters numerator slot");
+        key(m, CnCwKey.DIGIT_1, CnCwKey.DOWN, CnCwKey.DIGIT_3, CnCwKey.RIGHT,
+                CnCwKey.ADD, CnCwKey.FRACTION);
+        check(m.state().semanticCursor().slot() == CnCwCursorPath.Slot.FRACTION_NUMERATOR,
+                "a/b after + keeps + and enters second numerator slot");
+        key(m, CnCwKey.DIGIT_1, CnCwKey.DOWN, CnCwKey.DIGIT_6, CnCwKey.EXE);
+        check("1/2".equals(m.state().result()), "1/3 + 1/6 via Casio template-first input -> 1/2, got: " + m.state().result());
+
+        // 3. History and calculationProcessDisplay never leak "1a/b3".
+        check("1/3+1/6".equals(m.calculationProcessDisplay()),
+                "process display uses readable /: " + m.calculationProcessDisplay());
+        m.openHistory();
+        String histLabel = m.state().menuItems().get(0).label();
+        check("1/3+1/6".equals(histLabel) && !histLabel.contains("a/b"),
+                "history label uses readable /: " + histLabel);
+        key(m, CnCwKey.BACK);
+
+        // 4. Stepping out of √ with RIGHT seals the radical when typing continues outside.
+        key(m, CnCwKey.AC, CnCwKey.SQRT, CnCwKey.DIGIT_2, CnCwKey.DIGIT_5,
+                CnCwKey.RIGHT, CnCwKey.ADD, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check("6".equals(m.state().result()), "√25 → + 1 must equal 6, got: " + m.state().result());
+
+        // 5. Post-EXE replay: LEFT lands at end, RIGHT lands at start; postfix x² continues from Ans.
+        key(m, CnCwKey.LEFT);
+        check(!m.state().resultShown() && m.state().cursor() == m.cursorLimit(),
+                "LEFT after EXE enters replay at end");
+        key(m, CnCwKey.EXE, CnCwKey.RIGHT);
+        check(!m.state().resultShown() && m.state().cursor() == 0,
+                "RIGHT after EXE enters replay at start");
+        key(m, CnCwKey.EXE, CnCwKey.SQUARE, CnCwKey.EXE);
+        check("36".equals(m.state().result()), "x² after 6 evaluates Ans² = 36, got: " + m.state().result());
+
+        // 6. NEGATE renders clean "−5" instead of "(−)5" and round-trips through paste.
+        key(m, CnCwKey.AC, CnCwKey.NEGATE, CnCwKey.DIGIT_5, CnCwKey.EXE);
+        check("−5".equals(m.calculationProcessDisplay()), "negate displays clean −5: " + m.calculationProcessDisplay());
+        String negProc = m.calculationProcessDisplay();
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression(negProc) > 0, "pasting −5 succeeds");
+        key(m, CnCwKey.EXE);
+        near(-5.0, m.state().ans(), "pasted −5 evaluates to -5");
+
+        // 7. Clipboard paste handles mixed fractions, thousands commas, Unicode superscripts, and leading '='.
+        eval(m, "3 1/4");
+        near(3.25, m.state().ans(), "pasted mixed fraction '3 1/4' evaluates to 3.25 (not 31/4)");
+        eval(m, "12,345.5 + 1,000");
+        near(13345.5, m.state().ans(), "pasted thousands-grouped numbers strip commas cleanly");
+        eval(m, "1.5×10⁻³");
+        near(0.0015, m.state().ans(), "pasted Unicode superscript scientific number evaluates");
+        eval(m, "= 42.5");
+        near(42.5, m.state().ans(), "pasted leading '=' result evaluates");
+    }
+
+    private void normalCalculationBugFixes() {
+        CnCwMachine m = calculate();
+
+        // 1. EXP (×10ˣ) binds tightly as one scientific literal and never leaks into trailing ops or steals enclosing ')'.
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.EXP, CnCwKey.DIGIT_3,
+                CnCwKey.ADD, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check("2001".equals(m.state().result()), "2 EXP 3 + 1 must equal 2001, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_1, CnCwKey.DIVIDE, CnCwKey.DIGIT_2,
+                CnCwKey.EXP, CnCwKey.DIGIT_3, CnCwKey.EXE);
+        check("1/2000".equals(m.state().result()), "1 ÷ 2 EXP 3 must equal 1/2000, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.EXP, CnCwKey.DIGIT_3,
+                CnCwKey.SQUARE, CnCwKey.EXE);
+        check("4000000".equals(m.state().result()), "2 EXP 3 x² must equal 4000000, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.EXP, CnCwKey.DIGIT_3, CnCwKey.EXE);
+        check("1000".equals(m.state().result()), "EXP 3 with empty mantissa must equal 1000, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.EXP, CnCwKey.SUBTRACT, CnCwKey.DIGIT_3, CnCwKey.EXE);
+        check("1/500".equals(m.state().result()), "2 EXP − 3 must equal 1/500, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.SIN, CnCwKey.DIGIT_3, CnCwKey.EXP, CnCwKey.DIGIT_1,
+                CnCwKey.CLOSE_PAREN, CnCwKey.ADD, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check("3/2".equals(m.state().result()), "sin(3×10¹)+1 must equal 3/2, got: " + m.state().result());
+
+        // 2. Stacked a/b and xʸ preserve WYSIWYG precedence and multi-term slot integrity.
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_6, CnCwKey.DIVIDE, CnCwKey.DIGIT_2,
+                CnCwKey.FRACTION, CnCwKey.DIGIT_3, CnCwKey.EXE);
+        check("9".equals(m.state().result()), "6 ÷ 2 a/b 3 must equal 9, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_6, CnCwKey.DIVIDE, CnCwKey.FRACTION,
+                CnCwKey.DIGIT_1, CnCwKey.DOWN, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("12".equals(m.state().result()), "6 ÷ a/b 1 ↓ 2 must equal 12, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.FRACTION, CnCwKey.DIGIT_1, CnCwKey.ADD, CnCwKey.DIGIT_2,
+                CnCwKey.DOWN, CnCwKey.DIGIT_3, CnCwKey.ADD, CnCwKey.DIGIT_4, CnCwKey.EXE);
+        check("3/7".equals(m.state().result()), "a/b 1+2 ↓ 3+4 must equal 3/7, got: " + m.state().result());
+
+        // Stepping out of a wrapped multi-term denominator takes one RIGHT press.
+        key(m, CnCwKey.AC, CnCwKey.FRACTION, CnCwKey.DIGIT_1, CnCwKey.ADD, CnCwKey.DIGIT_2,
+                CnCwKey.DOWN, CnCwKey.DIGIT_3, CnCwKey.ADD, CnCwKey.DIGIT_4,
+                CnCwKey.RIGHT, CnCwKey.ADD, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check("10/7".equals(m.state().result()), "(1+2)/(3+4) → + 1 must equal 10/7, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.POWER, CnCwKey.DIGIT_1,
+                CnCwKey.ADD, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("8".equals(m.state().result()), "2 xʸ 1+2 must equal 8, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.POWER, CnCwKey.DIGIT_1,
+                CnCwKey.ADD, CnCwKey.DIGIT_2, CnCwKey.RIGHT, CnCwKey.ADD, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check("9".equals(m.state().result()), "2 xʸ 1+2 → + 1 must equal 9, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.POWER, CnCwKey.DIGIT_1,
+                CnCwKey.FRACTION, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("√2".equals(m.state().result()), "2 xʸ 1 a/b 2 must equal exact √2, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.FRACTION, CnCwKey.DIGIT_3,
+                CnCwKey.POWER, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("4/9".equals(m.state().result()), "2 a/b 3 xʸ 2 must equal 4/9, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.POWER, CnCwKey.DIGIT_3,
+                CnCwKey.POWER, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("512".equals(m.state().result()), "2 xʸ 3 xʸ 2 must stay right-associative (512), got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.POWER, CnCwKey.SUBTRACT, CnCwKey.DIGIT_3, CnCwKey.EXE);
+        check("1/8".equals(m.state().result()), "2 xʸ − 3 must equal 1/8, got: " + m.state().result());
+        eval(m, "2^-3");
+        check("1/8".equals(m.state().result()), "pasted 2^-3 must equal 1/8, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.FRACTION, CnCwKey.SUBTRACT, CnCwKey.DIGIT_1,
+                CnCwKey.DOWN, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("-1/2".equals(m.state().result()), "a/b − 1 ↓ 2 must equal -1/2, got: " + m.state().result());
+
+        // 3. SUBTRACT after binary operators acts as unary minus instead of overwriting the operator.
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_5, CnCwKey.MULTIPLY, CnCwKey.SUBTRACT, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("-10".equals(m.state().result()), "5 × − 2 must equal -10, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_6, CnCwKey.DIVIDE, CnCwKey.SUBTRACT, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("-3".equals(m.state().result()), "6 ÷ − 2 must equal -3, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_5, CnCwKey.SUBTRACT, CnCwKey.SUBTRACT, CnCwKey.DIGIT_2, CnCwKey.EXE);
+        check("7".equals(m.state().result()), "5 − − 2 must equal 7, got: " + m.state().result());
+
+        // 4. Exact tangent zeros and poles in degrees.
+        eval(m, "tan(180)");
+        check("0".equals(m.state().result()), "tan(180) must equal 0, got: " + m.state().result());
+        eval(m, "1/tan(180)");
+        check("Math ERROR".equals(m.state().result()), "1/tan(180) must report Math ERROR, got: " + m.state().result());
+
+        // 5. Pure rational fractions stay exact up to Casio's 10-char display bound.
+        eval(m, "1000/3");
+        check("1000/3".equals(m.state().result()), "1000/3 stays exact, got: " + m.state().result());
+        eval(m, "1/1000");
+        check("1/1000".equals(m.state().result()), "1/1000 stays exact, got: " + m.state().result());
+        eval(m, "100+10%");
+        check("1001/10".equals(m.state().result()), "100+10% stays exact 1001/10, got: " + m.state().result());
+
+        // 6. Euler e, adjacent tokens, complex fallback postfix ops, and paste ÷R.
+        eval(m, "2e+1");
+        near(2 * Math.E + 1, m.state().ans(), "pasted 2e+1 treats e as Euler constant");
+        eval(m, "2e-1");
+        near(2 * Math.E - 1, m.state().ans(), "pasted 2e-1 treats e as Euler constant");
+        eval(m, "1E3");
+        check("1000".equals(m.state().result()), "pasted 1E3 stays scientific 1000, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.DIGIT_2, CnCwKey.SHIFT, CnCwKey.NEGATE,
+                CnCwKey.ADD, CnCwKey.SHIFT, CnCwKey.DIGIT_9, CnCwKey.EXE);
+        check("5.436563657+i".equals(m.state().result()), "2e+i evaluates cleanly, got: " + m.state().result());
+
+        key(m, CnCwKey.AC, CnCwKey.SHIFT, CnCwKey.DIGIT_9, CnCwKey.SHIFT, CnCwKey.DIGIT_7, CnCwKey.EXE);
+        check("3.141592654i".equals(m.state().result()), "i π keeps lexical boundary, got: " + m.state().result());
+
+        eval(m, "sqrt(-4)+2e");
+        check("5.436563657+2i".equals(m.state().result()), "√(-4)+2e evaluates cleanly, got: " + m.state().result());
+        eval(m, "sqrt(-4)+50%");
+        check("0.5+2i".equals(m.state().result()), "√(-4)+50% evaluates cleanly, got: " + m.state().result());
+        eval(m, "sqrt(-4)+3!");
+        check("6+2i".equals(m.state().result()), "√(-4)+3! evaluates cleanly, got: " + m.state().result());
+
+        eval(m, "10÷R3");
+        check("商=3\n余数=1".equals(m.state().result()), "pasted 10÷R3 evaluates remainder, got: " + m.state().result());
+
+        // 7. Decimal mark COMMA + digit separator ON uses dot for thousands and comma for decimal.
+        m.applySettings(m.state().settings()
+                .withInputOutput(CnCwSettings.InputOutput.MATH_DECIMAL)
+                .withDecimalMark(CnCwSettings.DecimalMark.COMMA)
+                .withDigitSeparator(true));
+        eval(m, "1234567.89");
+        check("1.234.567,89".equals(m.state().result()),
+                "COMMA decimal + digit separator formats 1.234.567,89, got: " + m.state().result());
+
+        // 8. Function table accepts f(x) = 2e^x without lexing 2e as a malformed exponent.
+        CnCwMachine ft = calculate();
+        ft.dispatch(CnCwKey.HOME);
+        ft.activateHomeItem(homeItemIndex(ft, "FUNCTION_TABLE"));
+        ft.dispatch(CnCwKey.DOWN); // single function f(x)
+        ft.dispatch(CnCwKey.OK);
+        key(ft, CnCwKey.DIGIT_2, CnCwKey.SHIFT, CnCwKey.NEGATE, CnCwKey.POWER, CnCwKey.VAR_X, CnCwKey.OK,
+                CnCwKey.DIGIT_0, CnCwKey.OK, CnCwKey.DIGIT_2, CnCwKey.OK, CnCwKey.DIGIT_1, CnCwKey.EXE);
+        check(!ft.state().calculationState().isError() && ft.state().result().contains("2"),
+                "FUNCTION_TABLE f(x)=2e^x computes cleanly, got: " + ft.state().result());
     }
 
     private static int homeItemIndex(CnCwMachine m, String id) {

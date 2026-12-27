@@ -320,9 +320,14 @@ public final class ScalarExpressionEngine {
                 case "/" -> b.isZero() ? null : a.divide(b);
                 case "^" -> {
                     Rational exponent = b.rational();
-                    if (exponent == null || !exponent.isInteger()
-                            || exponent.numerator().bitLength() > 31) yield null;
-                    yield a.pow(exponent.numerator().intValue());
+                    if (exponent == null || exponent.numerator().bitLength() > 31
+                            || exponent.denominator().bitLength() > 31) yield null;
+                    if (exponent.isInteger()) yield a.pow(exponent.numerator().intValue());
+                    Rational baseRational = a.rational();
+                    if (baseRational == null) yield null;
+                    ExactValue root = ExactValue.root(baseRational,
+                            exponent.denominator().intValue());
+                    yield root == null ? null : root.pow(exponent.numerator().intValue());
                 }
                 case "nPr", "nCr", "÷R" -> exactInteger(evaluate(context, depth));
                 default -> null;
@@ -741,8 +746,17 @@ public final class ScalarExpressionEngine {
                 char c = source.charAt(position);
                 if (Character.isDigit(c) || c == '.') position++;
                 else if ((c == 'E' || c == 'e') && !exponent) {
-                    exponent = true; position++;
-                    if (position < source.length() && (source.charAt(position) == '+' || source.charAt(position) == '-')) position++;
+                    int probe = position + 1;
+                    if (probe < source.length()
+                            && (source.charAt(probe) == '+' || source.charAt(probe) == '-')) {
+                        probe++;
+                    }
+                    if (probe < source.length() && Character.isDigit(source.charAt(probe))) {
+                        exponent = true;
+                        position = probe;
+                    } else {
+                        break;
+                    }
                 } else break;
             }
             return new Token(TokenType.NUMBER, source.substring(start, position), start);
@@ -949,9 +963,10 @@ public final class ScalarExpressionEngine {
             }
             case "tan" -> {
                 validateTrigArgument(x, context.angleUnit(), position);
-                double radians = toRadians(x, context.angleUnit());
-                if (Math.abs(Math.cos(radians)) < 1e-14) throw math("Tangent domain", position);
-                yield Math.tan(radians);
+                double cos = AngleTrig.cos(x, context.angleUnit());
+                if (Math.abs(cos) < 1e-14) throw math("Tangent domain", position);
+                double sin = AngleTrig.sin(x, context.angleUnit());
+                yield sin == 0.0 ? 0.0 : sin / cos;
             }
             case "asin" -> {
                 if (Math.abs(x) > 1.0) throw math("asin domain", position);

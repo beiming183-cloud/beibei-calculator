@@ -83,7 +83,13 @@ public final class CalculatorView extends View {
     private int pressedListIndex = -1;
     private boolean listScrolled;
     private float listDownX, listDownY, listLastScrollY;
+    private int workflowPointerId = -1;
+    private float workflowDownX, workflowDownY;
+    private Runnable workflowLongPress;
     private boolean selectionTapCandidate;
+    private boolean selectionHandleDragged;
+    private CnCwModeEngine.ModeResult keyValueResult;
+    private int keyValueFirstItem;
     private final RectF statusBackBounds = new RectF();
     private final RectF statusUndoBounds = new RectF();
     private final RectF statusHistoryBounds = new RectF();
@@ -159,8 +165,7 @@ public final class CalculatorView extends View {
         // make a routine calculation pay for a menu transition first.
         state = machine.dispatch(CnCwKey.OK);
         if (!restorePersistedState(context)) {
-            state = machine.applySettings(CnCwSettings.defaults()
-                    .withInputOutput(CnCwSettings.InputOutput.MATH_DECIMAL));
+            state = machine.applySettings(CnCwSettings.defaults());
         } else {
             state = machine.state();
         }
@@ -168,7 +173,7 @@ public final class CalculatorView extends View {
         setFocusableInTouchMode(true);
         setSoundEffectsEnabled(false);
         setHapticFeedbackEnabled(true);
-        setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        setLayerType(View.LAYER_TYPE_NONE, null);
         setKeepScreenOn(false);
         setContentDescription(BuildConfig.MODEL_LABEL
                 + " independent scientific calculator, HOME screen");
@@ -227,7 +232,8 @@ public final class CalculatorView extends View {
             case NUMBER -> KeyKind.NUMBER;
             case OPERATOR -> KeyKind.OPERATOR;
             case FUNCTION -> KeyKind.FUNCTION;
-            case CONTROL, CONTEXT -> KeyKind.STRIP;
+            case CONTROL -> KeyKind.CONTROL;
+            case CONTEXT -> KeyKind.STRIP;
             case NAV -> KeyKind.NAV;
             case OK -> KeyKind.OK;
             case SHIFT -> KeyKind.SHIFT;
@@ -331,19 +337,24 @@ public final class CalculatorView extends View {
             }
         }
 
-        float pillVPad = dp(2f);
-        float pillHPad = dp(4.5f);
-        float pillGap = dp(3.5f);
-        float cursorRight = lcd.right - dp(4f);
-        paint.setTextSize(sp(10f));
+        float pillVPad = dp(1.8f);
+        float pillHPad = dp(3.5f);
+        float pillGap = dp(4.5f);
+        float cursorRight = lcd.right - dp(5f);
+        paint.setTextSize(sp(9.5f));
 
-        cursorRight = drawStatusPill(canvas, compactDisplayMode(), cursorRight, lcd.top + pillVPad,
+        String ioBadge = (state.settings().inputOutput() == CnCwSettings.InputOutput.MATH_MATH
+                || state.settings().inputOutput() == CnCwSettings.InputOutput.MATH_DECIMAL)
+                ? "Math" : "Line";
+        String formatLabel = state.settings().displayMode() == CnCwSettings.DisplayMode.NORM_1
+                ? ioBadge : ioBadge + "·" + compactDisplayMode();
+        cursorRight = drawStatusPill(canvas, formatLabel, cursorRight, lcd.top + pillVPad,
                 barBottom - pillVPad, pillHPad, statusFormatBounds, false);
         cursorRight -= pillGap;
 
         String angleLabel = state.settings().angleUnit().name().substring(0, 1);
         cursorRight = drawStatusPill(canvas, angleLabel, cursorRight, lcd.top + pillVPad,
-                barBottom - pillVPad, pillHPad, statusAngleBounds, false);
+                barBottom - pillVPad, pillHPad, statusAngleBounds, true);
         cursorRight -= pillGap;
 
         if (state.screen().isApplication() && !state.applicationLanding() && state.historySize() > 0) {
@@ -361,35 +372,48 @@ public final class CalculatorView extends View {
         String flags = (evaluating ? "… " : "")
                 + (state.shiftArmed() ? "S " : "")
                 + (state.verificationMode() ? "✓ " : "")
-                + (state.engineeringMode() ? "E " : "")
-                + (state.overwriteMode() ? "O " : "")
+                + (state.engineeringMode() ? "ENG " : "")
+                + (state.overwriteMode() ? "INS " : "")
                 + (state.statementSequenceActive() ? "▮▮ " : "");
         if (!flags.isEmpty()) {
             paint.setColor(state.shiftArmed() ? SHIFT_INK_ACTIVE : LCD_INK);
             paint.setTypeface(FACE_BOLD);
-            paint.setTextSize(sp(10f));
+            paint.setTextSize(sp(9.5f));
             paint.setTextAlign(Paint.Align.RIGHT);
             canvas.drawText(flags.trim(), cursorRight - dp(1f),
                     centeredBaseline(lcd.top, barBottom), paint);
         }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.argb(48, 24, 58, 45));
+        canvas.drawRect(lcd.left, barBottom - dp(0.6f), lcd.right, barBottom, paint);
     }
 
+    /** Crisp Casio-style monochrome LCD annunciator (boxed badge only when inverted, no web-style grey capsule). */
     private float drawStatusPill(Canvas canvas, String label, float rightEdge,
                                  float top, float bottom, float hPad,
-                                 RectF hitOut, boolean active) {
-        paint.setTypeface(FACE_MEDIUM);
-        paint.setTextSize(sp(10f));
+                                 RectF hitOut, boolean boxed) {
+        paint.setTypeface(boxed ? FACE_BOLD : FACE_MEDIUM);
+        paint.setTextSize(sp(9.5f));
         float textWidth = paint.measureText(label);
-        float pillWidth = Math.max(dp(18f), textWidth + hPad * 2f);
+        float pillWidth = Math.max(dp(14f), textWidth + hPad * 2f);
         float left = rightEdge - pillWidth;
-        scratch.set(left, top, rightEdge, bottom);
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(active ? LCD_DARK : Color.argb(30, 24, 58, 45));
-        canvas.drawRoundRect(scratch, dp(3.5f), dp(3.5f), paint);
-        paint.setColor(active ? LCD : LCD_INK);
+        scratch.set(left, top + dp(0.6f), rightEdge, bottom - dp(0.6f));
+        if (boxed) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(LCD_DARK);
+            canvas.drawRoundRect(scratch, dp(1.8f), dp(1.8f), paint);
+            paint.setColor(LCD);
+        } else {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(0.65f));
+            paint.setColor(Color.argb(85, 24, 58, 45));
+            canvas.drawRoundRect(scratch, dp(1.8f), dp(1.8f), paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(LCD_INK);
+        }
         paint.setTextAlign(Paint.Align.CENTER);
         canvas.drawText(label, scratch.centerX(), centeredBaseline(top, bottom), paint);
-        hitOut.set(left - dp(2f), top - dp(3f), rightEdge + dp(2f), bottom + dp(5f));
+        hitOut.set(left - dp(2.5f), top - dp(3f), rightEdge + dp(2.5f), bottom + dp(6f));
         return left;
     }
 
@@ -459,7 +483,8 @@ public final class CalculatorView extends View {
 
     private boolean isStructuredResultScreen() {
         return state.screen().isApplication() && !state.applicationLanding()
-                && state.resultShown() && state.hasStructuredApplicationResult();
+                && state.resultShown()
+                && (state.hasStructuredApplicationResult() || state.hasWorkflowInput());
     }
 
     private void drawApplicationGlyph(Canvas canvas, String id, RectF cell, int color) {
@@ -597,11 +622,12 @@ public final class CalculatorView extends View {
         float available = lcd.width() - dp(12);
         CnCwModeEngine.ModeResult structuredResult = state.resultShown()
                 && state.hasStructuredApplicationResult() ? state.applicationResult() : null;
-        boolean showExpandedAnsProcess = structuredResult == null
+        boolean workflowOutcome = state.resultShown() && state.hasWorkflowInput();
+        boolean showExpandedAnsProcess = structuredResult == null && !workflowOutcome
                 && state.resultShown()
                 && state.expression().contains("Ans")
                 && !machine.calculationProcessDisplay().isBlank();
-        if (structuredResult == null) {
+        if (structuredResult == null && !workflowOutcome) {
             if (showExpandedAnsProcess) {
                 drawInspectionProcess(canvas, machine.calculationProcessDisplay(), lcd,
                         contentTop, contentBottom, available);
@@ -612,16 +638,18 @@ public final class CalculatorView extends View {
             if (state.hasSelection()) {
                 drawSelectionHandles(canvas, lcd, contentTop, contentBottom);
             }
+        } else if (structuredResult == null && workflowOutcome && state.workflowInput() != null) {
+            paint.setColor(LCD_INK);
+            paint.setTypeface(FACE_BOLD);
+            paint.setTextAlign(Paint.Align.LEFT);
+            paint.setTextSize(sp(11f));
+            canvas.drawText(ellipsize(state.workflowInput().spec().title(), available * 0.65f),
+                    lcd.left + dp(6), contentTop + dp(13f), paint);
         }
         if (structuredResult != null && structuredResult.layout() != CnCwModeEngine.ResultLayout.TEXT) {
             drawStructuredApplicationResult(canvas, structuredResult, lcd,
                     contentTop, contentBottom, available);
         } else if (state.resultShown() && !state.result().isEmpty()) {
-            if (structuredResult == null && state.canToggleResultFormat()
-                    && !state.resultFormatToggleHint().isEmpty()) {
-                drawFormatToggleBadge(canvas, state.resultFormatToggleHint(),
-                        lcd, contentTop, contentBottom);
-            }
             String[] lines = state.result().split("\\n", -1);
             paint.setTypeface(FACE_MEDIUM);
             paint.setTextAlign(Paint.Align.RIGHT);
@@ -645,32 +673,17 @@ public final class CalculatorView extends View {
         } else if (!state.livePreview().isEmpty()) {
             drawLivePreview(canvas, state.livePreview(), lcd, contentTop, contentBottom, available);
         } else {
-            paint.setColor(Color.argb(155, 13, 38, 28));
-            paint.setTypeface(FACE_NORMAL);
-            paint.setTextSize(sp(13.5f));
-            paint.setTextAlign(Paint.Align.RIGHT);
-            canvas.drawText(ellipsize(state.status(), available * 0.8f), lcd.right - dp(6),
-                    contentBottom - dp(1), paint);
+            String hint = state.hasSelection() ? "轻点选区可复制 / 粘贴"
+                    : (!state.status().equals(title) ? state.status() : "");
+            if (!hint.isEmpty()) {
+                paint.setColor(Color.argb(145, 13, 38, 28));
+                paint.setTypeface(FACE_NORMAL);
+                paint.setTextSize(sp(12.5f));
+                paint.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText(ellipsize(hint, available * 0.85f), lcd.right - dp(6),
+                        contentBottom - dp(1), paint);
+            }
         }
-    }
-
-    private void drawFormatToggleBadge(Canvas canvas, String hint, RectF lcd,
-                                       float contentTop, float contentBottom) {
-        String label = "⇄ " + hint;
-        paint.setTypeface(FACE_MEDIUM);
-        paint.setTextSize(sp(10f));
-        float textWidth = paint.measureText(label);
-        float top = contentTop + (contentBottom - contentTop) * 0.56f;
-        float bottom = top + dp(15f);
-        float left = lcd.left + dp(6f);
-        float right = left + textWidth + dp(9f);
-        scratch.set(left, top, right, bottom);
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(Color.argb(28, 24, 58, 45));
-        canvas.drawRoundRect(scratch, dp(4f), dp(4f), paint);
-        paint.setColor(Color.argb(185, 13, 38, 28));
-        paint.setTextAlign(Paint.Align.CENTER);
-        canvas.drawText(label, scratch.centerX(), centeredBaseline(top, bottom), paint);
     }
 
     private void drawLivePreview(Canvas canvas, String preview, RectF lcd,
@@ -709,6 +722,22 @@ public final class CalculatorView extends View {
         paint.setTextAlign(Paint.Align.LEFT);
         paint.setTextSize(sp(11f));
         canvas.drawText(input.spec().title(), grid.left, grid.top - dp(6f), paint);
+        String wfStatus = state.status();
+        if (wfStatus != null && !wfStatus.isEmpty() && !wfStatus.equals(input.spec().title())) {
+            boolean warn = wfStatus.startsWith("还有空白项")
+                    || wfStatus.startsWith("输入格式错误")
+                    || wfStatus.startsWith("操作不可用")
+                    || wfStatus.startsWith("输入包含");
+            String cleanWfStatus = wfStatus.replace(" · " + input.spec().title(), "")
+                    .replace("x^4", "x⁴").replace("x^3", "x³").replace("x^2", "x²");
+            paint.setColor(warn ? SHIFT_INK_ACTIVE : Color.argb(165, 13, 38, 28));
+            paint.setTypeface(warn ? FACE_BOLD : FACE_NORMAL);
+            paint.setTextAlign(Paint.Align.RIGHT);
+            paint.setTextSize(sp(9.2f));
+            canvas.drawText(ellipsize(cleanWfStatus, grid.width() * 0.58f),
+                    grid.right, grid.top - dp(6f), paint);
+            paint.setColor(LCD_INK);
+        }
 
         for (int column = 0; column < input.columns(); column++) {
             float left = grid.left + rowHeader + column * cellWidth;
@@ -749,10 +778,15 @@ public final class CalculatorView extends View {
                 paint.setTypeface(selected ? FACE_MEDIUM : FACE_NORMAL);
                 paint.setTextAlign(Paint.Align.CENTER);
                 paint.setTextSize(sp(10.5f));
-                String value = input.isChoiceCell(row, column)
-                        ? input.displayCell(row, column)
-                        : selected ? cleanClipboardText(state.displayText())
-                        : input.cell(row, column);
+                String value;
+                if (input.isChoiceCell(row, column)) {
+                    value = input.displayCell(row, column);
+                } else if (selected) {
+                    String raw = state.displayText().replace("a/b", "/");
+                    value = (windowFocused && !cursorVisible) ? raw.replace("│", " ") : raw;
+                } else {
+                    value = input.cell(row, column);
+                }
                 canvas.drawText(ellipsize(value, cellWidth - dp(5f)),
                         scratch.centerX(), centeredBaseline(top, top + cellHeight), paint);
             }
@@ -813,7 +847,7 @@ public final class CalculatorView extends View {
                 || layout == CnCwWorkflowSpec.InputLayout.PAIRED_SERIES
                 || layout == CnCwWorkflowSpec.InputLayout.FIXED_FIELDS)
                 && column < input.spec().fields().size()) {
-            return input.spec().fields().get(column).label();
+            return prettifyExponentLabel(input.spec().fields().get(column).label());
         }
         if (layout == CnCwWorkflowSpec.InputLayout.VECTOR_SET) {
             return column == 0 ? "x" : column == 1 ? "y" : "z";
@@ -824,6 +858,11 @@ public final class CalculatorView extends View {
         }
         if (layout == CnCwWorkflowSpec.InputLayout.COEFFICIENTS) return "系数";
         return Integer.toString(column + 1);
+    }
+
+    private static String prettifyExponentLabel(String label) {
+        if (label == null) return "";
+        return label.replace("^2", "²").replace("^3", "³").replace("^4", "⁴");
     }
 
     private String workflowRowLabel(CnCwWorkflowSession.Snapshot input, int row) {
@@ -913,17 +952,31 @@ public final class CalculatorView extends View {
     private void drawKeyValueResult(Canvas canvas, CnCwModeEngine.ModeResult result,
                                     RectF lcd, float contentTop, float contentBottom,
                                     float available) {
+        if (keyValueResult != result) {
+            keyValueResult = result;
+            keyValueFirstItem = 0;
+        }
         float resultTop = contentTop + dp(12f);
         paint.setColor(LCD_INK);
         paint.setTypeface(FACE_BOLD);
         paint.setTextAlign(Paint.Align.LEFT);
         paint.setTextSize(sp(10.5f));
-        canvas.drawText(ellipsize(result.title(), available * 0.48f),
+        canvas.drawText(ellipsize(result.title(), available * 0.62f),
                 lcd.left + dp(6), resultTop, paint);
 
         List<CnCwModeEngine.ResultItem> items = result.items();
-        int count = Math.min(4, items.size());
-        if (count == 0) return;
+        int total = items.size();
+        if (total == 0) return;
+        int maxStart = Math.max(0, total - 4);
+        keyValueFirstItem = Math.max(0, Math.min(keyValueFirstItem, maxStart));
+        int count = Math.min(4, total - keyValueFirstItem);
+        if (total > 4) {
+            paint.setTypeface(FACE_NORMAL);
+            paint.setTextAlign(Paint.Align.RIGHT);
+            paint.setTextSize(sp(8.5f));
+            canvas.drawText((keyValueFirstItem + 1) + "–" + (keyValueFirstItem + count) + "/" + total,
+                    lcd.right - dp(6), resultTop, paint);
+        }
         int columns = count == 1 ? 1 : 2;
         int rows = (count + columns - 1) / columns;
         float top = resultTop + dp(4f);
@@ -935,7 +988,7 @@ public final class CalculatorView extends View {
             int column = index % columns;
             float left = lcd.left + dp(6) + column * cellWidth;
             float centerY = top + row * rowHeight + rowHeight * 0.52f;
-            CnCwModeEngine.ResultItem item = items.get(index);
+            CnCwModeEngine.ResultItem item = items.get(keyValueFirstItem + index);
             paint.setTypeface(FACE_NORMAL);
             paint.setTextSize(sp(9.5f));
             paint.setTextAlign(Paint.Align.LEFT);
@@ -1187,14 +1240,16 @@ public final class CalculatorView extends View {
             return;
         }
         NaturalMetrics metrics = measureNaturalSlot(slot, slotSize);
-        if (!state.resultShown()) {
+        if (!state.resultShown() || state.calculationState().isError()) {
             scratch.set(left + dp(0.8f), baseline - metrics.top + dp(1.5f),
                     left + metrics.width - dp(0.8f), baseline + metrics.bottom - dp(1.0f));
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(0.85f));
-            paint.setColor(slot.containsCursor()
-                    ? Color.argb(85, 13, 38, 28)
-                    : Color.argb(135, 13, 38, 28));
+            paint.setColor(state.calculationState().isError()
+                    ? SHIFT_INK_ACTIVE
+                    : (slot.containsCursor()
+                    ? Color.argb(95, 13, 38, 28)
+                    : Color.argb(145, 13, 38, 28)));
             canvas.drawRoundRect(scratch, dp(1.5f), dp(1.5f), paint);
             paint.setStyle(Paint.Style.FILL);
         }
@@ -1517,23 +1572,35 @@ public final class CalculatorView extends View {
         canvas.restore();
     }
 
-    /** Draws phone-style handles at the two semantic selection boundaries. */
+    /** Draws symmetric bottom-hanging phone handles aligned to the selected slot's visual band. */
     private void drawSelectionHandles(Canvas canvas, RectF lcd,
                                       float contentTop, float contentBottom) {
-        float startX = displaySemanticBoundaryX(
-                semanticSelectionPathForBoundary(state.selectionStart()));
-        float endX = displaySemanticBoundaryX(
-                semanticSelectionPathForBoundary(state.selectionEnd()));
-        float top = contentTop + dp(1.5f);
-        float bottom = Math.min(contentBottom - dp(10), contentTop + dp(34));
+        CnCwCursorPath startPath = semanticSelectionPathForBoundary(state.selectionStart());
+        CnCwCursorPath endPath = semanticSelectionPathForBoundary(state.selectionEnd());
+        float startX = displaySemanticBoundaryX(startPath);
+        float endX = displaySemanticBoundaryX(endPath);
+        float baseSize = sp(25f);
+        NaturalMetrics metrics = measureNatural(state.naturalExpression(), baseSize);
+        float baseline = Math.min(contentTop + metrics.top + dp(2),
+                contentTop + (contentBottom - contentTop) * 0.54f);
+        float centerY = semanticSlotCenterY(startPath == null ? CnCwCursorPath.Slot.ROW : startPath.slot(),
+                baseline, baseSize);
+        float halfBand = (startPath != null && (startPath.slot() == CnCwCursorPath.Slot.SUPERSCRIPT_EXPONENT
+                || startPath.slot() == CnCwCursorPath.Slot.ROOT_INDEX)) ? baseSize * 0.28f
+                : (startPath != null && (startPath.slot() == CnCwCursorPath.Slot.FRACTION_NUMERATOR
+                || startPath.slot() == CnCwCursorPath.Slot.FRACTION_DENOMINATOR)) ? baseSize * 0.34f
+                : baseSize * 0.44f;
+        float top = Math.max(contentTop + dp(1f), centerY - halfBand);
+        float bottom = Math.min(contentBottom - dp(7f), centerY + halfBand + dp(3f));
         paint.setColor(LCD_DARK);
-        paint.setStrokeWidth(dp(1.15f));
+        paint.setStrokeWidth(dp(1.2f));
         paint.setStyle(Paint.Style.STROKE);
-        canvas.drawLine(startX, top + dp(4), startX, bottom, paint);
-        canvas.drawLine(endX, top, endX, bottom - dp(4), paint);
+        canvas.drawLine(startX, top, startX, bottom, paint);
+        canvas.drawLine(endX, top, endX, bottom, paint);
         paint.setStyle(Paint.Style.FILL);
-        canvas.drawCircle(startX, bottom + dp(2.2f), dp(2.6f), paint);
-        canvas.drawCircle(endX, top - dp(2.2f), dp(2.6f), paint);
+        float r = dp(2.8f);
+        canvas.drawCircle(startX - r * 0.45f, bottom + r * 0.9f, r, paint);
+        canvas.drawCircle(endX + r * 0.45f, bottom + r * 0.9f, r, paint);
     }
 
     /** Draws a result without losing trailing digits to an ellipsis. */
@@ -2014,6 +2081,43 @@ public final class CalculatorView extends View {
             drawDirectionGlyph(canvas, hit.spec.key, visual);
         } else if (pageRocker) {
             drawPageRockerGlyph(canvas, hit.spec.key, visual);
+        } else if (hit.spec.kind == KeyKind.CONTROL) {
+            boolean hasShiftAction = !hit.spec.secondary.isEmpty();
+            if (!hasShiftAction) {
+                drawFittedCentered(canvas, hit.spec.main, visual.centerX(),
+                        visual.top, visual.bottom, visual.height() * 0.34f,
+                        visual.width() * 0.84f, dp(11), INK_DARK, FACE_MEDIUM);
+            } else {
+                drawFittedCentered(canvas, hit.spec.secondary, visual.centerX(),
+                        visual.top + dp(1.5f), visual.top + visual.height() * 0.36f,
+                        visual.height() * 0.22f, visual.width() * 0.88f,
+                        dp(8.5f), shiftArmed ? SHIFT_INK_ACTIVE : SHIFT_INK,
+                        shiftArmed ? FACE_BOLD : FACE_MEDIUM);
+                drawFittedCentered(canvas, hit.spec.main, visual.centerX(),
+                        visual.top + visual.height() * 0.28f, visual.bottom,
+                        visual.height() * 0.33f, visual.width() * 0.86f,
+                        dp(11), shiftArmed ? INK_DIM : INK_DARK, FACE_MEDIUM);
+            }
+        } else if (hit.spec.kind == KeyKind.STRIP) {
+            // Context keys (变量 / 功能 / 目录 / 工具) are direct primary keys, not SHIFT legends.
+            drawFittedCentered(canvas, hit.spec.secondary, visual.centerX(),
+                    visual.top + dp(1.5f), visual.top + visual.height() * 0.38f,
+                    scaledSecondarySize(hit) * 0.94f, visual.width() * 0.90f,
+                    dp(9), Color.argb(190, 18, 30, 24), FACE_MEDIUM);
+            drawFittedCentered(canvas, hit.spec.main, visual.centerX(),
+                    visual.top + visual.height() * 0.31f, visual.bottom,
+                    scaledMainSize(hit) * 0.94f, visual.width() * 0.88f,
+                    dp(11), INK_DARK, FACE_NORMAL);
+        } else if (hit.spec.kind == KeyKind.SHIFT) {
+            int shiftColor = shiftKeyArmed ? SHIFT_INK_ACTIVE : SHIFT_INK;
+            drawFittedCentered(canvas, hit.spec.secondary, visual.centerX(),
+                    visual.top + dp(1.5f), visual.top + visual.height() * 0.40f,
+                    scaledSecondarySize(hit) * 0.95f, visual.width() * 0.92f,
+                    dp(9.5f), shiftColor, FACE_BOLD);
+            drawFittedCentered(canvas, hit.spec.main, visual.centerX(),
+                    visual.top + visual.height() * 0.32f, visual.bottom,
+                    scaledMainSize(hit) * 0.92f, visual.width() * 0.88f,
+                    dp(11), shiftColor, FACE_BOLD);
         } else {
             boolean darkInk = true;
             paint.setColor(darkInk ? INK_DARK : INK_LIGHT);
@@ -2085,7 +2189,22 @@ public final class CalculatorView extends View {
                     }
                     if (state.hasWorkflowInput() && !state.resultShown()) {
                         if (!selectWorkflowActionAt(event.getX(), event.getY())) {
-                            selectWorkflowCellAt(event.getX(), event.getY());
+                            if (selectWorkflowCellAt(event.getX(), event.getY())
+                                    && !state.workflowInput().isChoiceCell(
+                                            state.workflowInput().selectedRow(),
+                                            state.workflowInput().selectedColumn())) {
+                                workflowPointerId = pointerId;
+                                workflowDownX = event.getX();
+                                workflowDownY = event.getY();
+                                workflowLongPress = () -> {
+                                    if (workflowPointerId == pointerId) {
+                                        workflowPointerId = -1;
+                                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                                        showWorkflowCellClipboardMenu();
+                                    }
+                                };
+                                gestureHandler.postDelayed(workflowLongPress, 380);
+                            }
                         }
                         return true;
                     }
@@ -2113,20 +2232,27 @@ public final class CalculatorView extends View {
                         // Keep the handles visually small, but give each boundary a much
                         // larger phone-style grab zone. Users should not need to land on
                         // the tiny knob itself before they can adjust an existing selection.
-                        float handleHitTop = contentTop - dp(10);
-                        float handleHitBottom = Math.min(contentBottom, contentTop + dp(52));
-                        float handleXSlop = dp(26);
+                        float handleHitTop = contentTop - dp(8);
+                        float handleHitBottom = contentBottom;
+                        float handleXSlop = dp(28);
                         boolean inHandleBand = event.getY() >= handleHitTop
                                 && event.getY() <= handleHitBottom;
                         float startXDistance = Math.abs(event.getX() - startX);
                         float endXDistance = Math.abs(event.getX() - endX);
                         boolean startHit = inHandleBand && startXDistance <= handleXSlop;
                         boolean endHit = inHandleBand && endXDistance <= handleXSlop;
+                        float left = Math.min(startX, endX) - dp(6);
+                        float right = Math.max(startX, endX) + dp(6);
+                        boolean inSelectedBox = event.getX() >= left && event.getX() <= right
+                                && event.getY() >= contentTop - dp(4)
+                                && event.getY() <= contentTop + (contentBottom - contentTop) * 0.62f;
                         if (startHit || endHit) {
                             selectionDragEdge = startHit && endHit
                                     ? (startXDistance <= endXDistance ? -1 : 1)
                                     : startHit ? -1 : 1;
                             displaySelectionMode = true;
+                            selectionHandleDragged = false;
+                            selectionTapCandidate = inSelectedBox;
                             lastDragCursor = selectionDragEdge < 0
                                     ? state.selectionStart() : state.selectionEnd();
                             lastDragSemantic = selectionDragEdge < 0
@@ -2134,13 +2260,9 @@ public final class CalculatorView extends View {
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                             return true;
                         }
-                        float left = Math.min(startX, endX) - dp(6);
-                        float right = Math.max(startX, endX) + dp(6);
-                        float textTop = contentTop - dp(4);
-                        float textBottom = Math.min(contentBottom, contentTop + dp(38));
-                        if (event.getX() >= left && event.getX() <= right
-                                && event.getY() >= textTop && event.getY() <= textBottom) {
+                        if (inSelectedBox) {
                             selectionTapCandidate = true;
+                            selectionHandleDragged = false;
                             return true;
                         }
                     }
@@ -2149,11 +2271,10 @@ public final class CalculatorView extends View {
                         if (displayPressed) {
                             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                             displayLongPressTriggered = true;
-                            if (isStructuredResultScreen() || (state.resultShown() && state.hasAns()
-                                    && isResultBand(displayDownY))) {
-                                // A long-press on the lower result line must expose the
-                                // clipboard actions directly. Previously it tried to select
-                                // the expression above, making “复制 Ans” effectively unreachable.
+                            if (isStructuredResultScreen()
+                                    || (state.resultShown() && !state.calculationState().isError()
+                                            && isResultBand(displayDownY))
+                                    || (state.hasAns() && isResultBand(displayDownY))) {
                                 displaySelectionMode = false;
                                 selectionDragEdge = 0;
                                 postInvalidateOnAnimation();
@@ -2193,6 +2314,16 @@ public final class CalculatorView extends View {
                 return true;
             }
             case MotionEvent.ACTION_MOVE -> {
+                if (workflowPointerId >= 0) {
+                    int idx = event.findPointerIndex(workflowPointerId);
+                    if (idx < 0 || Math.abs(event.getX(idx) - workflowDownX) >= dp(12)
+                            || Math.abs(event.getY(idx) - workflowDownY) >= dp(12)) {
+                        if (workflowLongPress != null) gestureHandler.removeCallbacks(workflowLongPress);
+                        workflowLongPress = null;
+                        workflowPointerId = -1;
+                    }
+                    return true;
+                }
                 if (homePointerId >= 0) {
                     int index = event.findPointerIndex(homePointerId);
                     if (index < 0 || Math.abs(event.getX(index) - homeDownX) >= dp(10)
@@ -2233,12 +2364,17 @@ public final class CalculatorView extends View {
                     if (displayIndex < 0) return true;
                     float displayX = event.getX(displayIndex);
                     float displayY = event.getY(displayIndex);
+                    float dx = displayX - displayDownX;
+                    float dy = displayY - displayDownY;
                     if (displaySelectionMode) {
+                        if (!selectionHandleDragged && Math.abs(dx) < dp(5) && Math.abs(dy) < dp(8)) {
+                            return true;
+                        }
+                        selectionHandleDragged = true;
+                        selectionTapCandidate = false;
                         moveSelectionBoundaryToDisplayPosition(displayX, displayY);
                         return true;
                     }
-                    float dx = displayX - displayDownX;
-                    float dy = displayY - displayDownY;
                     if (selectionTapCandidate) {
                         if (Math.abs(dx) > dp(10) || Math.abs(dy) > dp(10)) {
                             selectionTapCandidate = false;
@@ -2246,8 +2382,7 @@ public final class CalculatorView extends View {
                         return true;
                     }
                     if (Math.abs(dx) > dp(4) && Math.abs(dx) > Math.abs(dy)) {
-                        if (state.resultShown() && state.canToggleResultFormat()
-                                && isResultBand(displayDownY)) {
+                        if (isStructuredResultScreen()) {
                             return true;
                         }
                         if (displayLongPress != null) gestureHandler.removeCallbacks(displayLongPress);
@@ -2262,6 +2397,11 @@ public final class CalculatorView extends View {
                 // after a display finger has already left the screen.
                 touchRouter.pointerUp(pointerId);
                 if (pointerId == repeatingPointerId) stopKeyRepeat();
+                if (pointerId == workflowPointerId) {
+                    if (workflowLongPress != null) gestureHandler.removeCallbacks(workflowLongPress);
+                    workflowLongPress = null;
+                    workflowPointerId = -1;
+                }
                 if (pointerId == homePointerId) {
                     int index = pressedHomeIndex;
                     homePointerId = -1; pressedHomeIndex = -1;
@@ -2323,19 +2463,27 @@ public final class CalculatorView extends View {
                     displayPressed = false;
                     displayPointerId = -1;
                     if (displayLongPress != null) gestureHandler.removeCallbacks(displayLongPress);
-                    if (displaySelectionMode || displayLongPressTriggered) {
-                        displaySelectionMode = false;
-                        displayLongPressTriggered = false;
-                        selectionDragEdge = 0;
-                        selectionTapCandidate = false;
-                        // Phone-style behavior: releasing a handle keeps the selection.
-                        postInvalidateOnAnimation();
-                        return true;
-                    }
                     float upX = event.getX(actionIndex);
                     float upY = event.getY(actionIndex);
                     float dx = upX - displayDownX;
                     float dy = upY - displayDownY;
+                    if (displaySelectionMode || displayLongPressTriggered) {
+                        boolean tappedSelection = selectionTapCandidate
+                                && !selectionHandleDragged && !displayLongPressTriggered
+                                && Math.abs(dx) < dp(12) && Math.abs(dy) < dp(12);
+                        displaySelectionMode = false;
+                        displayLongPressTriggered = false;
+                        selectionDragEdge = 0;
+                        selectionTapCandidate = false;
+                        selectionHandleDragged = false;
+                        if (tappedSelection) {
+                            showClipboardMenu();
+                            return true;
+                        }
+                        // Phone-style behavior: releasing a handle keeps the selection.
+                        postInvalidateOnAnimation();
+                        return true;
+                    }
                     if (selectionTapCandidate) {
                         selectionTapCandidate = false;
                         if (Math.abs(dx) < dp(12) && Math.abs(dy) < dp(12)) {
@@ -2344,14 +2492,6 @@ public final class CalculatorView extends View {
                         return true;
                     }
                     if (Math.abs(dx) < dp(18) && Math.abs(dy) < dp(18)) {
-                        if (state.resultShown() && !isStructuredResultScreen()
-                                && state.canToggleResultFormat() && isResultBand(upY)) {
-                            invalidateEvaluation();
-                            state = machine.toggleResultFormat();
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                            postInvalidateOnAnimation();
-                            return true;
-                        }
                         moveCursorToDisplayPosition(upX, upY, false);
                         resetCursorBlink();
                     }
@@ -2482,6 +2622,9 @@ public final class CalculatorView extends View {
         listPointerId = -1;
         pressedListIndex = -1;
         listScrolled = false;
+        workflowPointerId = -1;
+        if (workflowLongPress != null) gestureHandler.removeCallbacks(workflowLongPress);
+        workflowLongPress = null;
         displayPressed = false;
         displayPointerId = -1;
         displaySelectionMode = false;
@@ -2769,37 +2912,82 @@ public final class CalculatorView extends View {
         }).show();
     }
 
+    private void showWorkflowCellClipboardMenu() {
+        String cellText = cleanClipboardText(state.displayText()).replace("a/b", "/");
+        List<String> actions = new ArrayList<>();
+        if (!cellText.isEmpty()) actions.add("复制当前格");
+        actions.add("粘贴");
+        if (!cellText.isEmpty()) actions.add("清空当前格");
+        String[] items = actions.toArray(new String[0]);
+        new AlertDialog.Builder(getContext()).setItems(items, (dialog, which) -> {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            switch (items[which]) {
+                case "复制当前格" -> copyText(cellText, "已复制单元格内容");
+                case "清空当前格" -> dispatchKey(CnCwKey.AC);
+                default -> pasteClipboardText();
+            }
+        }).show();
+    }
+
     private void showClipboardMenu() {
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
         boolean hasSelection = state.hasSelection();
         boolean hasAns = state.hasAns();
+        boolean structuredOutcome = isStructuredResultScreen();
+        boolean validResultShown = state.resultShown()
+                && !state.calculationState().isError()
+                && !cleanClipboardText(state.result()).isEmpty();
+        String rawResult = cleanClipboardText(state.result());
+        String decResult = validResultShown ? decimalResult(rawResult) : "";
         List<String> actions = new ArrayList<>();
-        if (hasSelection && !isStructuredResultScreen()) actions.add("复制选区");
-        if (!isStructuredResultScreen()) actions.add("复制计算过程");
-        actions.add("复制计算结果");
+        if (hasSelection && !structuredOutcome) {
+            actions.add("复制选区");
+            actions.add("剪切选区");
+            actions.add("粘贴替换");
+        }
+        if (!structuredOutcome && machine.cursorLimit() > 0) actions.add("复制计算过程");
+        if (validResultShown) {
+            actions.add("复制计算结果");
+            if (!structuredOutcome && !rawResult.equals(decResult) && !rawResult.contains("\n")) {
+                actions.add("复制原格式结果 (" + rawResult + ")");
+            }
+        }
         if (hasAns) actions.add("复制 Ans");
-        actions.add("粘贴");
+        if (!structuredOutcome && !hasSelection) actions.add("粘贴");
+        if (actions.isEmpty()) actions.add("粘贴");
         String[] items = actions.toArray(new String[0]);
         new AlertDialog.Builder(getContext()).setItems(items, (dialog, which) -> {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             String action = items[which];
-            switch (action) {
-                case "复制选区" -> copyText(cleanClipboardText(machine.selectedExpression()), "已复制选区");
-                case "复制计算过程" -> copyText(cleanClipboardText(machine.calculationProcessDisplay()), "已复制展开后的计算过程");
-                case "复制计算结果" -> copyText(decimalResult(state.result()), "已复制十进制结果");
-                case "复制 Ans" -> copyText(ansClipboardText(), "已复制 Ans");
-                default -> pasteClipboardText();
+            if ("复制选区".equals(action)) {
+                copyText(cleanClipboardText(machine.selectedExpression()), "已复制选区");
+            } else if ("剪切选区".equals(action)) {
+                copyText(cleanClipboardText(machine.selectedExpression()), "已剪切选区");
+                dispatchKey(CnCwKey.DEL);
+            } else if ("复制计算过程".equals(action)) {
+                copyText(cleanClipboardText(machine.calculationProcessDisplay()), "已复制公式/过程");
+            } else if ("复制计算结果".equals(action)) {
+                copyText(decResult, "已复制结果");
+            } else if (action.startsWith("复制原格式结果")) {
+                copyText(rawResult, "已复制原格式结果");
+            } else if ("复制 Ans".equals(action)) {
+                copyText(ansClipboardText(), "已复制 Ans");
+            } else {
+                pasteClipboardText();
             }
         }).show();
     }
 
     private String ansClipboardText() {
         if (!state.hasAns()) return "";
-        String currentResult = cleanClipboardText(state.result());
-        if (state.resultShown() && !currentResult.isEmpty()) {
-            return currentResult;
+        if (state.calculationState().complexValue() != null
+                && state.calculationState().complexValue().imaginary() != 0.0) {
+            String currentResult = cleanClipboardText(state.result());
+            if (state.resultShown() && !state.calculationState().isError() && !currentResult.isEmpty()) {
+                return currentResult;
+            }
         }
-        return BigDecimal.valueOf(state.ans()).stripTrailingZeros().toPlainString();
+        return formatPlainDecimal(state.ans());
     }
 
     private String cleanClipboardText(String text) {
@@ -2807,18 +2995,48 @@ public final class CalculatorView extends View {
         return text.replace("│", "").replace("▌", "").trim();
     }
 
+    private static String formatPlainDecimal(double value) {
+        if (!Double.isFinite(value)) return "";
+        if (value == 0.0) return "0";
+        return BigDecimal.valueOf(value)
+                .round(new java.math.MathContext(12, java.math.RoundingMode.HALF_UP))
+                .stripTrailingZeros()
+                .toPlainString();
+    }
+
     private String decimalResult(String text) {
         String clean = cleanClipboardText(text);
         if (clean.isEmpty()) return clean;
-        String ascii = clean.replace('−', '-');
+        // If core calculation state owns a real scalar value (e.g. 1/2, 3 1/4, √2/2, 2π),
+        // prefer that exact double unless it's a non-real complex or multi-item result.
+        if (!isStructuredResultScreen() && !clean.contains("\n")
+                && (state.calculationState().complexValue() == null
+                || state.calculationState().complexValue().imaginary() == 0.0)
+                && state.calculationState().scalarValue() != null) {
+            String plain = formatPlainDecimal(state.calculationState().scalarValue());
+            if (!plain.isEmpty()) return plain;
+        }
+        String ascii = clean.replace('−', '-').replace(",", "");
+        if (ascii.contains("×10^")) {
+            ascii = ascii.replace("×10^", "E").replace("(", "").replace(")", "");
+        }
         try {
             return BigDecimal.valueOf(Double.parseDouble(ascii)).stripTrailingZeros().toPlainString();
         } catch (NumberFormatException ignored) {
             int slash = ascii.indexOf('/');
             if (slash > 0 && slash == ascii.lastIndexOf('/')) {
                 try {
-                    BigDecimal a = new BigDecimal(ascii.substring(0, slash).trim());
+                    String leftPart = ascii.substring(0, slash).trim();
                     BigDecimal b = new BigDecimal(ascii.substring(slash + 1).trim());
+                    int space = leftPart.lastIndexOf(' ');
+                    if (space > 0) {
+                        BigDecimal whole = new BigDecimal(leftPart.substring(0, space).trim());
+                        BigDecimal num = new BigDecimal(leftPart.substring(space + 1).trim());
+                        BigDecimal frac = num.divide(b, 12, java.math.RoundingMode.HALF_UP);
+                        return (whole.signum() < 0 ? whole.subtract(frac) : whole.add(frac))
+                                .stripTrailingZeros().toPlainString();
+                    }
+                    BigDecimal a = new BigDecimal(leftPart);
                     return a.divide(b, 12, java.math.RoundingMode.HALF_UP)
                             .stripTrailingZeros().toPlainString();
                 } catch (ArithmeticException | NumberFormatException ignoredAgain) { }
@@ -2880,7 +3098,7 @@ public final class CalculatorView extends View {
 
     private void dispatchKey(CnCwKey key) {
         resetCursorBlink();
-        if (handleTableResultNavigation(key)) return;
+        if (handleTableResultNavigation(key) || handleKeyValueResultNavigation(key)) return;
         // Input mutations invalidate this request through the shared revision gate.
         // Keep identical in-flight work, including a result awaiting its UI callback.
         if (evaluating && pendingEvaluation != null && key == pendingEvaluationKey) return;
@@ -2957,6 +3175,33 @@ public final class CalculatorView extends View {
         return true;
     }
 
+    private boolean handleKeyValueResultNavigation(CnCwKey key) {
+        if (!state.resultShown() || !state.hasStructuredApplicationResult()) return false;
+        CnCwModeEngine.ModeResult result = state.applicationResult();
+        if (result == null || result.layout() != CnCwModeEngine.ResultLayout.KEY_VALUE) return false;
+        int total = result.items().size();
+        if (total <= 4) return false;
+        int delta = switch (key) {
+            case UP -> -2;
+            case DOWN -> 2;
+            case PAGE_UP -> -4;
+            case PAGE_DOWN -> 4;
+            default -> 0;
+        };
+        if (delta == 0) return false;
+        if (keyValueResult != result) {
+            keyValueResult = result;
+            keyValueFirstItem = 0;
+        }
+        int next = Math.max(0, Math.min(total - 4, keyValueFirstItem + delta));
+        if (next != keyValueFirstItem) {
+            keyValueFirstItem = next;
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        }
+        postInvalidateOnAnimation();
+        return true;
+    }
+
     private void cancelPendingEvaluation() {
         if (pendingEvaluation != null) {
             pendingEvaluation.cancel(true);
@@ -2974,10 +3219,26 @@ public final class CalculatorView extends View {
     }
 
     private boolean isEditingCursorActive() {
-        return windowFocused && state != null && state.poweredOn()
-                && state.screen().isApplication() && !state.applicationLanding()
-                && !state.resultShown() && !state.hasSelection()
-                && !state.hasWorkflowInput() && !state.spreadsheetGrid();
+        if (!windowFocused || state == null || !state.poweredOn()
+                || !state.screen().isApplication() || state.applicationLanding()
+                || state.resultShown() || state.hasSelection() || state.spreadsheetGrid()) {
+            return false;
+        }
+        if (state.hasWorkflowInput()) {
+            CnCwWorkflowSession.Snapshot wf = state.workflowInput();
+            return !wf.isChoiceCell(wf.selectedRow(), wf.selectedColumn());
+        }
+        return true;
+    }
+
+    private void invalidateDisplayOnly() {
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            postInvalidateOnAnimation();
+            return;
+        }
+        RectF lcd = displayBounds(getWidth());
+        postInvalidateOnAnimation((int) lcd.left - 4, (int) lcd.top - 4,
+                (int) lcd.right + 4, (int) lcd.bottom + 4);
     }
 
     private void resetCursorBlink() {
@@ -2996,7 +3257,7 @@ public final class CalculatorView extends View {
                     return;
                 }
                 cursorVisible = !cursorVisible;
-                postInvalidateOnAnimation();
+                invalidateDisplayOnly();
                 gestureHandler.postDelayed(this, CURSOR_BLINK_MS);
             }
         };
@@ -3080,14 +3341,34 @@ public final class CalculatorView extends View {
     }
 
     private KeyHit findHit(float x, float y) {
-        float extension = dp(2.2f);
+        float extension = dp(2.0f);
+        KeyHit best = null;
+        float bestDistSq = Float.MAX_VALUE;
         for (KeyHit hit : hitMap) {
-            if (x >= hit.touchBounds.left - extension && x <= hit.touchBounds.right + extension
-                    && y >= hit.touchBounds.top - extension && y <= hit.touchBounds.bottom + extension) {
-                return hit;
+            if (x < hit.touchBounds.left - extension || x > hit.touchBounds.right + extension
+                    || y < hit.touchBounds.top - extension || y > hit.touchBounds.bottom + extension) {
+                continue;
+            }
+            if (hit.spec.circular) {
+                float cx = hit.visualBounds.centerX();
+                float cy = hit.visualBounds.centerY();
+                float rx = Math.max(hit.visualBounds.width(), hit.touchBounds.width()) * 0.5f + extension;
+                float ry = Math.max(hit.visualBounds.height(), hit.touchBounds.height()) * 0.5f + extension;
+                float nx = (x - cx) / Math.max(1f, rx);
+                float ny = (y - cy) / Math.max(1f, ry);
+                if (nx * nx + ny * ny > 1.05f) continue;
+            }
+            float dx = x - hit.visualBounds.centerX();
+            float dy = y - hit.visualBounds.centerY();
+            float distSq = dx * dx + dy * dy;
+            boolean strictlyInside = hit.touchBounds.contains(x, y);
+            if (strictlyInside) distSq *= 0.25f;
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq;
+                best = hit;
             }
         }
-        return null;
+        return best;
     }
 
     private KeyHit findSpec(CnCwKey key) {

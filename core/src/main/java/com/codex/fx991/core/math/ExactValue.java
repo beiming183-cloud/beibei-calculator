@@ -216,9 +216,18 @@ public final class ExactValue {
         return result;
     }
 
-    /** Conservative fx-991 natural-display bounds for roots and coefficients. */
+    /** Conservative fx-991 natural-display bounds for roots, pi multiples, and fractions. */
     public boolean isDisplayable() {
         if (terms.size() > 2) return false;
+        if (terms.size() == 1 && terms.firstKey().isOne()) {
+            Rational coefficient = terms.values().iterator().next();
+            BigInteger absNum = coefficient.numerator().abs();
+            BigInteger den = coefficient.denominator();
+            if (den.equals(BigInteger.ONE)) {
+                return absNum.compareTo(BigInteger.valueOf(9_999_999_999L)) <= 0;
+            }
+            return absNum.toString().length() + den.toString().length() <= 9;
+        }
         for (Map.Entry<Basis, Rational> entry : terms.entrySet()) {
             Basis basis = entry.getKey();
             Rational coefficient = entry.getValue();

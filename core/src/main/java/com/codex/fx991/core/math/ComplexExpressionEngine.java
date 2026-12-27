@@ -143,7 +143,7 @@ public final class ComplexExpressionEngine {
         }
 
         ComplexValue parsePower() {
-            ComplexValue value = parsePrimary();
+            ComplexValue value = parsePostfix();
             skip();
             if (take('^')) {
                 ComplexValue exponent = parseUnary();
@@ -155,6 +155,27 @@ public final class ComplexExpressionEngine {
                 }
                 if (exponent.imaginary() == 0.0) return value.pow(exponent.real());
                 return value.log().multiply(exponent).exp();
+            }
+            return value;
+        }
+
+        ComplexValue parsePostfix() {
+            ComplexValue value = parsePrimary();
+            while (true) {
+                skip();
+                if (take('%')) {
+                    value = value.divide(new ComplexValue(100.0, 0.0));
+                } else if (take('!')) {
+                    if (value.imaginary() != 0.0 || value.real() != Math.rint(value.real())
+                            || value.real() < 0.0 || value.real() > 69.0) {
+                        throw new ArithmeticException("Factorial range");
+                    }
+                    double fact = 1.0;
+                    for (long k = 2L; k <= (long) value.real(); k++) fact *= k;
+                    value = new ComplexValue(fact, 0.0);
+                } else {
+                    break;
+                }
             }
             return value;
         }
@@ -192,6 +213,17 @@ public final class ComplexExpressionEngine {
                     }
                     return radicand.pow(1.0 / degree.real());
                 }
+                if (name.equalsIgnoreCase("log")) {
+                    ComplexValue first = parseExpression();
+                    skip();
+                    if (take(',')) {
+                        ComplexValue second = parseExpression();
+                        require(')');
+                        return second.log().divide(first.log());
+                    }
+                    require(')');
+                    return first.log().multiply(1.0 / Math.log(10.0));
+                }
                 ComplexValue argument = parseExpression();
                 require(')');
                 return function(name, argument);
@@ -207,6 +239,7 @@ public final class ComplexExpressionEngine {
                 case "abs" -> new ComplexValue(value.abs(), 0.0);
                 case "arg" -> new ComplexValue(fromRadians(value.argument(), angleUnit), 0.0);
                 case "sqrt" -> value.sqrt();
+                case "cbrt" -> value.pow(1.0 / 3.0);
                 case "exp" -> value.exp();
                 case "ln" -> value.log();
                 case "log" -> value.log().multiply(1.0 / Math.log(10.0));
@@ -231,8 +264,17 @@ public final class ComplexExpressionEngine {
                 char c = peek();
                 if (Character.isDigit(c) || c == '.') position++;
                 else if ((c == 'E' || c == 'e') && !exponent) {
-                    exponent = true; position++;
-                    if (!end() && (peek() == '+' || peek() == '-')) position++;
+                    int probe = position + 1;
+                    if (probe < source.length()
+                            && (source.charAt(probe) == '+' || source.charAt(probe) == '-')) {
+                        probe++;
+                    }
+                    if (probe < source.length() && Character.isDigit(source.charAt(probe))) {
+                        exponent = true;
+                        position = probe;
+                    } else {
+                        break;
+                    }
                 } else break;
             }
             return Double.parseDouble(source.substring(start, position));
@@ -252,7 +294,7 @@ public final class ComplexExpressionEngine {
         private boolean take(char value) { if (!end() && source.charAt(position) == value) { position++; return true; } return false; }
         private char peek() { return source.charAt(position); }
         private boolean end() { return position >= source.length(); }
-        private void skip() { while (!end() && Character.isWhitespace(peek())) position++; }
+        private void skip() { while (!end() && (Character.isWhitespace(peek()) || peek() == '\u2063')) position++; }
     }
 
     private static ComplexValue complexSin(ComplexValue z) {

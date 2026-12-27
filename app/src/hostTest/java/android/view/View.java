@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.os.Handler;
 public class View {
+ public static final int LAYER_TYPE_NONE=0;
  public static final int LAYER_TYPE_HARDWARE=2;
  private final Context context;
  private int width,height;
@@ -19,6 +20,7 @@ public class View {
  public void setKeepScreenOn(boolean b){}
  public void setContentDescription(CharSequence s){}
  public void postInvalidateOnAnimation(){}
+ public void postInvalidateOnAnimation(int l,int t,int r,int b){postInvalidateOnAnimation();}
  public boolean performHapticFeedback(int constant){return true;}
  public boolean post(Runnable r){return new Handler().post(r);}
  public int getWidth(){return width;}
