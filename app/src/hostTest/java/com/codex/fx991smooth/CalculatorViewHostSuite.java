@@ -35,6 +35,10 @@ public final class CalculatorViewHostSuite {
         run("all visible home slots use current viewport", CalculatorViewHostSuite::homeViewportTaps);
         run("home six-card and four-card layouts stay balanced", CalculatorViewHostSuite::homeBalancedLayout);
         run("function table navigation survives read-only result screen", CalculatorViewHostSuite::tableResultNavigation);
+        run("rejected paste preserves pending work", CalculatorViewHostSuite::rejectedPaste);
+        run("empty paste preserves an already posted result", CalculatorViewHostSuite::emptyPaste);
+        run("copy Ans uses latest fraction after history FORMAT", () -> historyAnswer(false));
+        run("copy Ans uses latest complex answer after history recall", () -> historyAnswer(true));
         run("paste invalidates a queued result", CalculatorViewHostSuite::pasteInvalidates);
         run("paste rejects an already posted old result", CalculatorViewHostSuite::postedResultInvalidates);
         run("touch cursor invalidates a queued result", CalculatorViewHostSuite::cursorInvalidates);
@@ -337,6 +341,64 @@ public final class CalculatorViewHostSuite {
             check(state(view).application() == com.codex.fx991.core.mode.ApplicationMode.STATISTICS
                     && state(view).applicationLanding(), "old result replaced statistics landing");
         } finally { release.countDown(); view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void rejectedPaste() throws Exception {
+        CalculatorView view = view();
+        CountDownLatch release = block(view);
+        try {
+            paste(view, "1+2"); key(view, CnCwKey.EXE);
+            paste(view, "56@2");
+            release.countDown();
+            settle(view);
+            check("3".equals(state(view).result()), "invalid text canceled pending work");
+        } finally { release.countDown(); view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void emptyPaste() throws Exception {
+        CalculatorView view = view();
+        try {
+            paste(view, "3+4"); key(view, CnCwKey.EXE);
+            executor(view).submit(() -> {}).get(2, TimeUnit.SECONDS);
+            paste(view, "   ");
+            Handler.advanceBy(0);
+            check("7".equals(state(view).result()), "empty paste discarded posted result");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
+    }
+
+    private static void historyAnswer(boolean complex) throws Exception {
+        CalculatorView view = view();
+        try {
+            if (complex) {
+                key(view, CnCwKey.HOME);
+                for (int i = 0; i < 5; i++) key(view, CnCwKey.RIGHT);
+                key(view, CnCwKey.OK);
+            }
+            paste(view, complex ? "1+i" : "1/2"); key(view, CnCwKey.EXE); settle(view);
+            key(view, CnCwKey.AC);
+            paste(view, complex ? "2+3i" : "1/3"); key(view, CnCwKey.EXE); settle(view);
+            key(view, CnCwKey.UP); key(view, CnCwKey.UP);
+            if (!complex) {
+                key(view, CnCwKey.FORMAT);
+                var commands = state(view).menuItems();
+                for (int i = 0; i < commands.size(); i++) {
+                    if ("decimal".equals(commands.get(state(view).selectedIndex()).id())) break;
+                    key(view, CnCwKey.DOWN);
+                }
+                key(view, CnCwKey.OK);
+            }
+            String shown = state(view).result();
+            check((complex ? "1+i" : "0.5").equals(shown), "history setup: " + shown);
+            Method menu = CalculatorView.class.getDeclaredMethod("showClipboardMenu");
+            menu.setAccessible(true);
+            menu.invoke(view);
+            var actions = java.util.Arrays.asList(android.app.AlertDialog.items);
+            android.app.AlertDialog.listener.onClick(null, actions.indexOf("复制 Ans"));
+            ClipboardManager clipboard = (ClipboardManager) view.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            String copied = clipboard.getPrimaryClip().getItemAt(0).coerceToText(view.getContext()).toString();
+            check((complex ? "2+3i" : "1/3").equals(copied), "copied historical display as Ans: " + copied);
+            check(shown.equals(state(view).result()), "copy changed historical result");
+        } finally { view.onDetachedFromWindow(); Handler.reset(); }
     }
 
     private static void pasteInvalidates() throws Exception {

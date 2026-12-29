@@ -207,6 +207,14 @@ public final class CnCwMachine {
 
     public CnCwUiState state() { return state; }
 
+    /** Ans belongs to the latest stored calculation, even while browsing or formatting history. */
+    public String answerDisplay() {
+        if (!hasAns) return "";
+        if (hasComplexAns) return formatComplex(complexAns, false);
+        if (exactAns != null && exactAns.isDisplayable()) return exactAns.display();
+        return BigDecimal.valueOf(ans).stripTrailingZeros().toPlainString();
+    }
+
     /**
      * Returns the human-readable calculation process for inspection/copying.
      * Ans is expanded to the already-expanded process that produced its value;

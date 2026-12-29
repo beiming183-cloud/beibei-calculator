@@ -2212,19 +2212,10 @@ public final class CalculatorView extends View {
                 case "复制选区" -> copyText(cleanClipboardText(machine.selectedExpression()), "已复制选区");
                 case "复制计算过程" -> copyText(cleanClipboardText(machine.calculationProcessDisplay()), "已复制展开后的计算过程");
                 case "复制计算结果" -> copyText(decimalResult(state.result()), "已复制十进制结果");
-                case "复制 Ans" -> copyText(ansClipboardText(), "已复制 Ans");
+                case "复制 Ans" -> copyText(cleanClipboardText(machine.answerDisplay()), "已复制 Ans");
                 default -> pasteClipboardText();
             }
         }).show();
-    }
-
-    private String ansClipboardText() {
-        if (!state.hasAns()) return "";
-        String currentResult = cleanClipboardText(state.result());
-        if (state.resultShown() && !currentResult.isEmpty()) {
-            return currentResult;
-        }
-        return BigDecimal.valueOf(state.ans()).stripTrailingZeros().toPlainString();
     }
 
     private String cleanClipboardText(String text) {
@@ -2273,8 +2264,10 @@ public final class CalculatorView extends View {
         CharSequence value = clipboard.getPrimaryClip().getItemAt(0).coerceToText(getContext());
         if (value == null) return;
 
-        invalidateEvaluation();
         int accepted = machine.pasteExpression(value.toString());
+        // Worker callbacks also run on the UI thread. Only an actual edit
+        // supersedes their snapshot; rejected and blank pastes leave it valid.
+        if (accepted > 0) invalidateEvaluation();
         state = machine.state();
         postInvalidateOnAnimation();
         String message = accepted < 0 ? "包含无法识别的符号，未粘贴"
