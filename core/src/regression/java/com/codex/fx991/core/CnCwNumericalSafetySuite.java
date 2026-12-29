@@ -63,6 +63,71 @@ public final class CnCwNumericalSafetySuite {
             var line = new StatisticsEngine.RegressionResult(StatisticsEngine.RegressionType.QUADRATIC, 0, 2, 1, Double.NaN);
             near(3, line.estimateX(7)[0], 0);
         });
+        test("three-point quadratic resolves the vertex and adjacent targets", () -> {
+            for (double sign : new double[]{1, -1}) {
+                var fit = StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
+                        new double[]{-1, 0, 1}, new double[]{1 + sign, 1, 1 + sign});
+                double[] tangent = fit.estimateX(1);
+                require(tangent.length == 2);
+                near(0, tangent[0], 0); near(0, tangent[1], 0);
+                require(fit.estimateX(Math.nextAfter(1.0, 1 - sign)).length == 0);
+                double inside = Math.nextAfter(1.0, 1 + sign);
+                double[] pair = fit.estimateX(inside);
+                require(pair.length == 2);
+                java.util.Arrays.sort(pair);
+                double delta = Math.sqrt(Math.abs(inside - 1));
+                near(-delta, pair[0], Math.ulp(delta)); near(delta, pair[1], Math.ulp(delta));
+            }
+        });
+        test("weighted reordered interpolation retains the minimum at large x", () -> {
+            var fit = StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
+                    new double[]{100000001, 99999999, -12, 100000000}, new double[]{1, 1, 8, 0},
+                    new double[]{3, 5, 0, 2});
+            double[] roots = fit.estimateX(0);
+            require(roots.length == 2);
+            near(100000000, roots[0], 0); near(100000000, roots[1], 0);
+            require(fit.estimateX(-1e-24).length == 0);
+        });
+        test("unsampled vertex survives uneven spacing and expanded frequencies", () -> {
+            // y = (x - 2)^2 + 1. None of the samples is the vertex.
+            var weighted = StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
+                    new double[]{-3, 0, 7}, new double[]{26, 5, 26}, new double[]{1, 2, 1});
+            var expanded = StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
+                    new double[]{0, 7, -3, 0}, new double[]{5, 26, 26, 5});
+            for (var fit : List.of(weighted, expanded)) {
+                near(1, fit.estimateY(2), 0);
+                double[] roots = fit.estimateX(1);
+                require(roots.length == 2);
+                near(2, roots[0], 0); near(2, roots[1], 0);
+                require(fit.estimateX(Math.nextDown(1.0)).length == 0);
+                double[] pair = fit.estimateX(Math.nextUp(1.0));
+                require(pair.length == 2 && pair[0] > 2 && pair[1] < 2);
+            }
+        });
+        test("manual quadratic keeps target when subtracting from a large intercept", () -> {
+            var fit = new StatisticsEngine.RegressionResult(StatisticsEngine.RegressionType.QUADRATIC,
+                    1, -200000000, 1e16, Double.NaN);
+            require(fit.estimateX(-1).length == 0);
+            double[] roots = fit.estimateX(1);
+            require(roots.length == 2);
+            near(100000001, roots[0], 0); near(99999999, roots[1], 0);
+        });
+        test("uneven interpolation preserves an exactly linear inverse", () -> {
+            var fit = StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
+                    new double[]{3, -1, 0}, new double[]{7, -1, 1});
+            double[] roots = fit.estimateX(5);
+            require(roots.length == 1);
+            near(2, roots[0], 1e-14);
+        });
+        test("quadratic inverse with widely separated coefficients keeps nonzero roots", () -> {
+            var model = new StatisticsEngine.RegressionResult(StatisticsEngine.RegressionType.QUADRATIC,
+                    1e200, 0, 0, Double.NaN);
+            require(model.estimateX(-1e-200).length == 0);
+            double[] roots = model.estimateX(1e-200);
+            require(roots.length == 2);
+            java.util.Arrays.sort(roots);
+            near(-1e-200, roots[0], 1e-215); near(1e-200, roots[1], 1e-215);
+        });
         test("quadratic near-rank-deficient design refuses an unreliable fit", () -> rejects(() ->
                 StatisticsEngine.regression(StatisticsEngine.RegressionType.QUADRATIC,
                         new double[]{0, 1e-16, 1}, new double[]{0, 1, 2})));

@@ -1,23 +1,55 @@
 package com.codex.fx991.core.math;
 
-/** Weighted quadratic least squares in scaled coordinates, without normal equations. */
-final class QuadraticRegression {
-    private final double center, scale, yOrigin, yScale;
-    private final double quadratic, linear, constant;
+import java.math.BigDecimal;
+import java.math.MathContext;
 
-    private QuadraticRegression(double center, double scale, double yOrigin, double yScale,
-                                double quadratic, double linear, double constant) {
-        this.center = center; this.scale = scale; this.yOrigin = yOrigin; this.yScale = yScale;
-        this.quadratic = quadratic; this.linear = linear; this.constant = constant;
+/** Weighted quadratic least squares in scaled coordinates, without normal equations. */
+abstract class QuadraticRegression {
+    abstract double estimateY(double x);
+    abstract double[] estimateX(double y);
+
+    private static final class Scaled extends QuadraticRegression {
+        private final double center, scale, yOrigin, yScale;
+        private final double quadratic, linear, constant;
+
+        private Scaled(double center, double scale, double yOrigin, double yScale,
+                       double quadratic, double linear, double constant) {
+            this.center = center; this.scale = scale; this.yOrigin = yOrigin; this.yScale = yScale;
+            this.quadratic = quadratic; this.linear = linear; this.constant = constant;
+        }
+
+        @Override double estimateY(double x) {
+            double t = (x - center) / scale;
+            double value = yOrigin + yScale * ((quadratic * t + linear) * t + constant);
+            finite(value);
+            return value;
+        }
+
+        @Override double[] estimateX(double y) {
+            BigDecimal factor = exact(yScale);
+            double[] roots = solveInverse(exact(quadratic).multiply(factor), exact(linear).multiply(factor),
+                    exact(constant).multiply(factor).add(exact(yOrigin)).subtract(exact(y)));
+            for (int i = 0; i < roots.length; i++) { roots[i] = center + scale * roots[i]; finite(roots[i]); }
+            return roots;
+        }
     }
 
     static StatisticsEngine.RegressionResult fit(double[] x, double[] y, double[] frequency) {
         double min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY, maxWeight = 0;
-        int rows = 0, first = -1;
+        int rows = 0, distinct = 0;
+        int[] samples = new int[3];
         for (int i = 0; i < x.length; i++) {
             CalculationBudget.checkpoint();
             if (frequency[i] == 0) continue;
-            if (first < 0) first = i;
+            // Expanded copies of a weighted observation must take the same path.
+            if (distinct <= samples.length) {
+                int j = 0;
+                while (j < distinct && (x[samples[j]] != x[i] || y[samples[j]] != y[i])) j++;
+                if (j == distinct) {
+                    if (j < samples.length) samples[j] = i;
+                    distinct++;
+                }
+            }
             rows++;
             min = Math.min(min, x[i]); max = Math.max(max, x[i]);
             maxWeight = Math.max(maxWeight, frequency[i]);
@@ -26,7 +58,7 @@ final class QuadraticRegression {
         double scale = (max - min) / 2, center = min + scale;
         finite(scale); finite(center);
         if (scale == 0) throw new ArithmeticException("Quadratic regression scale");
-        double origin = y[first], yScale = 0;
+        double origin = y[samples[0]], yScale = 0;
         for (int i = 0; i < y.length; i++) {
             CalculationBudget.checkpoint();
             if (frequency[i] > 0) yScale = Math.max(yScale, Math.abs(y[i] - origin));
@@ -48,7 +80,13 @@ final class QuadraticRegression {
             row++;
         }
         double[] coefficients = solveQr(design, rhs);
-        QuadraticRegression model = new QuadraticRegression(center, scale, origin, yScale,
+        if (distinct == 3) {
+            Interpolant model = new Interpolant(x, y, samples[0], samples[1], samples[2]);
+            return new StatisticsEngine.RegressionResult(StatisticsEngine.RegressionType.QUADRATIC,
+                    ratio(model.a, model.denominator), ratio(model.b, model.denominator),
+                    ratio(model.c, model.denominator), Double.NaN, model);
+        }
+        Scaled model = new Scaled(center, scale, origin, yScale,
                 coefficients[0], coefficients[1], coefficients[2]);
         double a = (model.quadratic * yScale / scale) / scale;
         double localSlope = model.linear * yScale / scale;
@@ -127,39 +165,77 @@ final class QuadraticRegression {
         return result;
     }
 
-    double estimateY(double x) {
-        double t = (x - center) / scale;
-        double value = yOrigin + yScale * ((quadratic * t + linear) * t + constant);
+    // Three independent observations determine an interpolant regardless of their
+    // positive weights. Keep a common denominator until after the sign test, so
+    // neither QR roundoff nor rounding the displayed coefficients moves the vertex.
+    private static final class Interpolant extends QuadraticRegression {
+        private final BigDecimal a, b, c, denominator;
+
+        Interpolant(double[] x, double[] y, int i, int j, int k) {
+            BigDecimal x0 = exact(x[i]), y0 = exact(y[i]);
+            BigDecimal u = exact(x[j]).subtract(x0), v = exact(x[k]).subtract(x0);
+            BigDecimal du = exact(y[j]).subtract(y0), dv = exact(y[k]).subtract(y0);
+            // Solve A*u^2 + B*u = du and A*v^2 + B*v = dv, then shift back.
+            BigDecimal det = u.multiply(v).multiply(u.subtract(v));
+            if (det.signum() == 0) throw new ArithmeticException("Quadratic regression is singular");
+            BigDecimal sign = BigDecimal.valueOf(det.signum());
+            denominator = det.abs();
+            a = du.multiply(v).subtract(dv.multiply(u)).multiply(sign);
+            BigDecimal slope = u.multiply(u).multiply(dv).subtract(v.multiply(v).multiply(du)).multiply(sign);
+            b = slope.subtract(a.multiply(x0).multiply(TWO));
+            c = denominator.multiply(y0).subtract(x0.multiply(slope.subtract(a.multiply(x0))));
+        }
+
+        @Override double estimateY(double x) {
+            BigDecimal t = exact(x);
+            return ratio(a.multiply(t).add(b).multiply(t).add(c), denominator);
+        }
+
+        @Override double[] estimateX(double y) {
+            return solveInverse(a, b, c.subtract(denominator.multiply(exact(y))));
+        }
+    }
+
+    private static final BigDecimal TWO = BigDecimal.valueOf(2);
+
+    private static BigDecimal exact(double value) {
         finite(value);
-        return value;
+        return new BigDecimal(value); // Preserve the actual binary input, including adjacent doubles.
     }
 
-    double[] estimateX(double y) {
-        double target = (y - yOrigin) / yScale;
-        finite(target);
-        double[] roots = realRoots(quadratic, linear, constant - target);
-        for (int i = 0; i < roots.length; i++) { roots[i] = center + scale * roots[i]; finite(roots[i]); }
-        return roots;
+    private static double ratio(BigDecimal numerator, BigDecimal denominator) {
+        double result = numerator.divide(denominator, MathContext.DECIMAL128).doubleValue();
+        finite(result);
+        return result;
     }
 
-    static double[] realRoots(double a, double b, double c) {
-        if (a == 0) {
-            if (b == 0) {
-                if (c == 0) throw new ArithmeticException("Indeterminate regression inverse");
+    static double[] realRoots(double a, double b, double c, double y) {
+        return solveInverse(exact(a), exact(b), exact(c).subtract(exact(y)));
+    }
+
+    private static double[] solveInverse(BigDecimal a, BigDecimal b, BigDecimal c) {
+        if (a.signum() == 0) {
+            if (b.signum() == 0) {
+                if (c.signum() == 0) throw new ArithmeticException("Indeterminate regression inverse");
                 return new double[0];
             }
-            double root = -c / b; finite(root); return new double[]{root};
+            return new double[]{ratio(c.negate(), b)};
         }
-        double scale = Math.max(Math.abs(a), Math.max(Math.abs(b), Math.abs(c)));
-        finite(scale);
-        a /= scale; b /= scale; c /= scale;
-        double discriminant = b * b - 4 * a * c;
-        if (discriminant < 0) return new double[0];
-        double q = -0.5 * (b + Math.copySign(Math.sqrt(discriminant), b));
-        if (q == 0) return new double[]{0, 0};
-        double first = q / a, second = c / q;
-        finite(first); finite(second);
-        return b >= 0 ? new double[]{second, first} : new double[]{first, second};
+        BigDecimal discriminant = b.multiply(b).subtract(a.multiply(c).multiply(BigDecimal.valueOf(4)));
+        if (discriminant.signum() < 0) return new double[0];
+        if (discriminant.signum() == 0) {
+            double root = ratio(b.negate(), a.multiply(TWO));
+            return new double[]{root, root};
+        }
+        // Android 8 lacks BigDecimal.sqrt. Scale by an even power of ten before
+        // taking the square root, avoiding underflow/overflow of the discriminant.
+        int exponent = (discriminant.precision() - discriminant.scale() - 1) / 2;
+        double mantissa = discriminant.scaleByPowerOfTen(-2 * exponent).doubleValue();
+        BigDecimal sqrt = exact(Math.sqrt(mantissa)).scaleByPowerOfTen(exponent);
+        BigDecimal q = b.abs().add(sqrt).divide(TWO);
+        if (b.signum() >= 0) q = q.negate();
+        double first = ratio(q, a), second = ratio(c, q);
+        return b.signum() >= 0 ? new double[]{second, first} : new double[]{first, second};
     }
 
     private static void finite(double value) {

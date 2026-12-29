@@ -300,7 +300,7 @@ public final class StatisticsEngine {
 
     /**
      * Coefficient accessors and the five-argument constructor retain their API.
-     * A fitted quadratic also retains immutable local coordinates for prediction;
+     * A fitted quadratic also retains an immutable prediction model;
      * rebuilding it from rounded display coefficients would lose that accuracy.
      */
     public static final class RegressionResult {
@@ -352,7 +352,7 @@ public final class StatisticsEngine {
             return switch (type) {
                 case LINEAR -> new double[] {(y - b) / a};
                 case QUADRATIC -> {
-                    yield quadraticModel == null ? QuadraticRegression.realRoots(a, b, c - y)
+                    yield quadraticModel == null ? QuadraticRegression.realRoots(a, b, c, y)
                             : quadraticModel.estimateX(y);
                 }
                 case LOGARITHMIC -> new double[] {Math.exp((y - a) / b)};
