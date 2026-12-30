@@ -149,6 +149,12 @@ public final class CnCwAuditStateSuite {
         key(m, CnCwKey.AC);
         check(m.pasteExpression("√[ ](3,8)") > 0, "visible root imports");
         equal("√[ ](3,8)", m.state().expression(), "visible root round-trips");
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression("Simp(1/2)") > 0, "visible simplify imports");
+        equal("Simp(1/2)", m.state().expression(), "visible simplify round-trips");
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression("logₐ(2,8)") > 0, "visible base-log imports");
+        equal("logₐ(2,8)", m.state().expression(), "visible base-log round-trips");
     }
 
     private void complexVerification() {

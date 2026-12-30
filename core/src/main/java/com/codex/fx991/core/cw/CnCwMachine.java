@@ -743,6 +743,8 @@ public final class CnCwMachine {
                 {"Rec(", "Rec(", "rec("},
                 {"Ran#", "Ran#", "ran("},
                 {"RanInt#(", "RanInt#(", "ranint("},
+                {"Simp(", "Simp(", "simp("},
+                {"logₐ(", "logₐ(", "log("},
                 {"sinh⁻¹(", "sinh⁻¹(", "asinh("},
                 {"cosh⁻¹(", "cosh⁻¹(", "acosh("},
                 {"tanh⁻¹(", "tanh⁻¹(", "atanh("},
