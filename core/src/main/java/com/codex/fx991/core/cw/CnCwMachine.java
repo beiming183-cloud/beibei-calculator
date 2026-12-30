@@ -721,6 +721,13 @@ public final class CnCwMachine {
     /** Matches multi-character evaluator/display spellings before char fallback. */
     private PasteMatch pasteLexeme(String source, int index) {
         String[][] spellings = {
+                // These are the display forms emitted by the editor.  Keep
+                // them alongside their ASCII evaluator spellings so copying
+                // a visible relation back into the editor is lossless.
+                {"≤", "≤", "<=", "binary"},
+                {"≥", "≥", ">=", "binary"},
+                {"≠", "≠", "!=", "binary"},
+                {"→", "→", "->", "binary"},
                 {"sinh⁻¹(", "sinh⁻¹(", "asinh("},
                 {"cosh⁻¹(", "cosh⁻¹(", "acosh("},
                 {"tanh⁻¹(", "tanh⁻¹(", "atanh("},

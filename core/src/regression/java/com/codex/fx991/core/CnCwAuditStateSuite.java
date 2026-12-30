@@ -23,6 +23,7 @@ public final class CnCwAuditStateSuite {
         test("workflow error recovery", this::workflowError);
         test("repeated HOME", this::repeatedHome);
         test("history FORMAT", this::historyFormat);
+        test("display relation paste", this::displayRelationPaste);
         test("complex verification", this::complexVerification);
         test("public scalar/complex precedence", this::expressionPrecedence);
         test("quadratic workflow retains large-offset coefficients", this::quadraticWorkflow);
@@ -130,6 +131,15 @@ public final class CnCwAuditStateSuite {
         key(c, CnCwKey.FORMAT); choose(c, "rectangular");
         equal("1+i", c.state().result(), "historical complex format");
         near(2, c.state().ans(), "complex formatting leaves newest Ans");
+    }
+
+    private void displayRelationPaste() {
+        CnCwMachine m = app(0);
+        equal(3, m.pasteExpression("1≤2"), "visible ≤ imports as one relation");
+        equal("1≤2", m.state().expression(), "visible ≤ round-trips through the editor");
+        key(m, CnCwKey.AC);
+        equal(3, m.pasteExpression("1≠2"), "visible ≠ imports as one relation");
+        equal("1≠2", m.state().expression(), "visible ≠ round-trips through the editor");
     }
 
     private void complexVerification() {
