@@ -140,6 +140,15 @@ public final class CnCwAuditStateSuite {
         key(m, CnCwKey.AC);
         equal(3, m.pasteExpression("1≠2"), "visible ≠ imports as one relation");
         equal("1≠2", m.state().expression(), "visible ≠ round-trips through the editor");
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression("Σ(x,1,3)") > 0, "visible sum imports");
+        equal("Σ(x,1,3)", m.state().expression(), "visible sum round-trips");
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression("∫(x,0,1)") > 0, "visible integral imports");
+        equal("∫(x,0,1)", m.state().expression(), "visible integral round-trips");
+        key(m, CnCwKey.AC);
+        check(m.pasteExpression("√[ ](3,8)") > 0, "visible root imports");
+        equal("√[ ](3,8)", m.state().expression(), "visible root round-trips");
     }
 
     private void complexVerification() {
